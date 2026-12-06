@@ -23,10 +23,10 @@ jobs:
               compileSdk = 34
               defaultConfig {
                   applicationId = "com.example.pixelcam"
-                  minSdk = 24
+                  minSdk = 29
                   targetSdk = 34
-                  versionCode = 1
-                  versionName = "1.0"
+                  versionCode = 2
+                  versionName = "2.0"
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
@@ -51,7 +51,7 @@ jobs:
               <uses-feature android:name="android.hardware.camera" android:required="false" />
 
               <application
-                  android:label="Пиксель-камера"
+                  android:label="PixelCam"
                   android:theme="@style/Theme.AppCompat.NoActionBar">
                   <activity
                       android:name=".MainActivity"
@@ -75,14 +75,30 @@ jobs:
           import android.graphics.Color
           import android.graphics.Paint
           import android.graphics.RectF
+          import android.view.MotionEvent
           import android.view.View
 
           class PixelView(context: Context) : View(context) {
               private var bmp: Bitmap? = null
-              private val paint = Paint().apply { isFilterBitmap = false; isAntiAlias = false }
+              private val paint = Paint()
               private val dst = RectF()
 
-              fun show(b: Bitmap) { bmp = b; invalidate() }
+              var onDrag: ((Float, Float) -> Unit)? = null
+              var onReset: (() -> Unit)? = null
+
+              private var lx = 0f
+              private var ly = 0f
+              private var lastTap = 0L
+
+              init {
+                  paint.isFilterBitmap = false
+                  paint.isAntiAlias = false
+              }
+
+              fun show(b: Bitmap) {
+                  bmp = b
+                  invalidate()
+              }
 
               override fun onDraw(canvas: Canvas) {
                   canvas.drawColor(Color.BLACK)
@@ -93,6 +109,154 @@ jobs:
                   dst.set((width - w) / 2, (height - h) / 2, (width + w) / 2, (height + h) / 2)
                   canvas.drawBitmap(b, null, dst, paint)
               }
+
+              override fun onTouchEvent(e: MotionEvent): Boolean {
+                  when (e.actionMasked) {
+                      MotionEvent.ACTION_DOWN -> {
+                          lx = e.x
+                          ly = e.y
+                          val t = e.eventTime
+                          if (t - lastTap < 300) onReset?.invoke()
+                          lastTap = t
+                      }
+                      MotionEvent.ACTION_MOVE -> {
+                          onDrag?.invoke(e.x - lx, e.y - ly)
+                          lx = e.x
+                          ly = e.y
+                      }
+                  }
+                  return true
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/pixelcam/Renderer.kt <<'EOF'
+          package com.example.pixelcam
+
+          import android.graphics.Bitmap
+          import android.graphics.Color
+          import kotlin.math.ceil
+          import kotlin.math.cos
+          import kotlin.math.max
+          import kotlin.math.min
+          import kotlin.math.sin
+
+          class Renderer(private val w: Int, private val h: Int) {
+              private val pix = IntArray(w * h)
+              private val zb = FloatArray(w * h)
+              private val bmps = arrayOf(
+                  Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888),
+                  Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+              )
+              private var cur = 0
+              private var prevH: FloatArray? = null
+              private val bg = Color.rgb(10, 10, 15)
+
+              fun render(
+                  colors: IntArray, lum: FloatArray, gw: Int, gh: Int, aspect: Float,
+                  effect: Int, depth: Float, yaw: Float, pitch: Float, palette: Int
+              ): Bitmap {
+                  val p = prevH
+                  if (p != null && p.size == lum.size) {
+                      for (i in lum.indices) lum[i] = p[i] * 0.5f + lum[i] * 0.5f
+                  }
+                  prevH = lum.copyOf()
+
+                  java.util.Arrays.fill(pix, bg)
+                  if (effect == 0) {
+                      drawFlat(colors, gw, gh)
+                  } else {
+                      draw3d(colors, lum, gw, gh, aspect, effect, depth, yaw, pitch, palette)
+                  }
+                  val b = bmps[cur]
+                  b.setPixels(pix, 0, w, 0, 0, w, h)
+                  cur = 1 - cur
+                  return b
+              }
+
+              private fun drawFlat(colors: IntArray, gw: Int, gh: Int) {
+                  val scale = min(w.toFloat() / gw, h.toFloat() / gh)
+                  val dw = (gw * scale).toInt()
+                  val dh = (gh * scale).toInt()
+                  val ox = (w - dw) / 2
+                  val oy = (h - dh) / 2
+                  for (y in 0 until dh) {
+                      val gy = min(gh - 1, (y / scale).toInt())
+                      for (x in 0 until dw) {
+                          val gx = min(gw - 1, (x / scale).toInt())
+                          pix[(oy + y) * w + ox + x] = colors[gy * gw + gx]
+                      }
+                  }
+              }
+
+              private fun draw3d(
+                  colors: IntArray, lum: FloatArray, gw: Int, gh: Int, aspect: Float,
+                  effect: Int, depth: Float, yaw: Float, pitch: Float, palette: Int
+              ) {
+                  java.util.Arrays.fill(zb, -1e9f)
+                  val cosY = cos(yaw)
+                  val sinY = sin(yaw)
+                  val cosP = cos(pitch)
+                  val sinP = sin(pitch)
+                  val dist = 3.2f
+                  val base = min(w * 0.5f / aspect, h * 0.5f) * 0.92f
+                  val f = base * dist
+                  val cell = 2f / gh
+                  val sizeK = if (effect == 3) 0.45f else 1.15f
+
+                  for (gy in 0 until gh) {
+                      for (gx in 0 until gw) {
+                          val i = gy * gw + gx
+                          val x = ((gx + 0.5f) / gw - 0.5f) * 2f * aspect
+                          val y = ((gy + 0.5f) / gh - 0.5f) * 2f
+                          val z = (lum[i] - 0.5f) * depth
+
+                          val x1 = x * cosY + z * sinY
+                          val z1 = -x * sinY + z * cosY
+                          val y2 = y * cosP - z1 * sinP
+                          val z2 = y * sinP + z1 * cosP
+
+                          val wv = dist - z2
+                          if (wv < 0.5f) continue
+                          val k = f / wv
+                          val px = w * 0.5f + x1 * k
+                          val py = h * 0.5f + y2 * k
+                          var s = ceil(cell * k * sizeK).toInt()
+                          if (s < 1) s = 1
+
+                          val col: Int
+                          if (effect == 2) {
+                              val xl = lum[gy * gw + max(0, gx - 1)]
+                              val xr = lum[gy * gw + min(gw - 1, gx + 1)]
+                              val yu = lum[max(0, gy - 1) * gw + gx]
+                              val yd = lum[min(gh - 1, gy + 1) * gw + gx]
+                              var sh = 0.62f + ((xr - xl) + (yd - yu)) * 3f
+                              if (sh < 0.12f) sh = 0.12f
+                              if (sh > 1f) sh = 1f
+                              val v = (sh * 255f).toInt()
+                              col = if (palette == 3) Color.rgb(v / 4, v, v / 3) else Color.rgb(v, v, v)
+                          } else {
+                              col = colors[i]
+                          }
+
+                          val x0 = (px - s / 2f).toInt()
+                          val y0 = (py - s / 2f).toInt()
+                          val xs = max(0, x0)
+                          val xe = min(w, x0 + s)
+                          val ys = max(0, y0)
+                          val ye = min(h, y0 + s)
+                          for (yy in ys until ye) {
+                              val row = yy * w
+                              for (xx in xs until xe) {
+                                  if (z2 > zb[row + xx]) {
+                                      zb[row + xx] = z2
+                                      pix[row + xx] = col
+                                  }
+                              }
+                          }
+                      }
+                  }
+              }
           }
           EOF
 
@@ -100,15 +264,27 @@ jobs:
           package com.example.pixelcam
 
           import android.Manifest
+          import android.content.ContentValues
           import android.content.pm.PackageManager
+          import android.content.res.ColorStateList
           import android.graphics.Bitmap
           import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.media.MediaRecorder
+          import android.net.Uri
+          import android.os.Build
           import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.os.ParcelFileDescriptor
+          import android.provider.MediaStore
           import android.view.Gravity
-          import android.view.ViewGroup
-          import android.widget.Button
+          import android.view.Surface
+          import android.view.View
           import android.widget.FrameLayout
           import android.widget.LinearLayout
+          import android.widget.ScrollView
           import android.widget.SeekBar
           import android.widget.TextView
           import android.widget.Toast
@@ -120,17 +296,61 @@ jobs:
           import androidx.camera.lifecycle.ProcessCameraProvider
           import androidx.core.content.ContextCompat
           import java.util.concurrent.Executors
+          import kotlin.math.sin
 
           class MainActivity : AppCompatActivity() {
 
+              private val BW = 540
+              private val BH = 960
+
+              private val ACC = Color.parseColor("#7CFFCB")
+              private val REC = Color.parseColor("#FF3B5C")
+              private val PANEL = Color.parseColor("#F2161620")
+              private val CHIP = Color.parseColor("#2B2B3A")
+              private val MUTED = Color.parseColor("#9AA0B4")
+
+              private val effectNames = listOf("Пиксели", "3D цвет", "3D глина", "3D точки")
+              private val paletteNames = listOf("Цвет", "Ч/Б", "4 уровня", "Ретро")
+
               private lateinit var pixelView: PixelView
+              private lateinit var statusText: TextView
+              private lateinit var timerText: TextView
+              private lateinit var recInner: View
+              private lateinit var autoBtn: TextView
+              private lateinit var sheet: View
+              private lateinit var scrim: View
+              private var paintEffectChips: ((Int) -> Unit)? = null
+
+              private val renderer = Renderer(BW, BH)
               private val exec = Executors.newSingleThreadExecutor()
+              private val ui = Handler(Looper.getMainLooper())
 
               @Volatile private var cols = 40
-              @Volatile private var mode = 0
+              @Volatile private var palette = 0
+              @Volatile private var effect = 1
+              @Volatile private var depthAmt = 0.8f
+              @Volatile private var yaw = 0f
+              @Volatile private var pitch = 0f
+              @Volatile private var auto = false
               @Volatile private var front = true
 
-              private val modeNames = listOf("Цвет", "Ч/Б", "4 уровня", "Ретро")
+              private val recLock = Any()
+              @Volatile private var recording = false
+              private var recorder: MediaRecorder? = null
+              private var recSurface: Surface? = null
+              private var recPfd: ParcelFileDescriptor? = null
+              private var recUri: Uri? = null
+              private var recStart = 0L
+
+              private val tick = object : Runnable {
+                  override fun run() {
+                      if (recording) {
+                          val s = ((System.currentTimeMillis() - recStart) / 1000).toInt()
+                          timerText.text = "● " + String.format("%02d:%02d", s / 60, s % 60)
+                          ui.postDelayed(this, 500)
+                      }
+                  }
+              }
 
               private val permLauncher =
                   registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
@@ -138,54 +358,320 @@ jobs:
                       else Toast.makeText(this, "Нужен доступ к камере", Toast.LENGTH_LONG).show()
                   }
 
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              private fun bgOf(color: Int, radiusDp: Int, oval: Boolean = false): GradientDrawable {
+                  val g = GradientDrawable()
+                  if (oval) g.setShape(GradientDrawable.OVAL)
+                  g.setColor(color)
+                  if (!oval) g.cornerRadius = dp(radiusDp).toFloat()
+                  return g
+              }
+
+              private fun pill(t: String, onClick: () -> Unit): TextView {
+                  val v = TextView(this)
+                  v.text = t
+                  v.setTextColor(Color.WHITE)
+                  v.textSize = 14f
+                  v.gravity = Gravity.CENTER
+                  v.setPadding(dp(16), dp(12), dp(16), dp(12))
+                  v.background = bgOf(Color.parseColor("#99000000"), 24)
+                  v.setOnClickListener { onClick() }
+                  return v
+              }
+
+              private fun sectionLabel(t: String): TextView {
+                  val v = TextView(this)
+                  v.text = t
+                  v.setTextColor(MUTED)
+                  v.textSize = 12f
+                  v.setPadding(0, dp(16), 0, dp(2))
+                  return v
+              }
+
+              private fun styleChip(t: TextView, selected: Boolean) {
+                  if (selected) {
+                      t.background = bgOf(ACC, 14)
+                      t.setTextColor(Color.parseColor("#0B0B10"))
+                      t.typeface = Typeface.DEFAULT_BOLD
+                  } else {
+                      t.background = bgOf(CHIP, 14)
+                      t.setTextColor(Color.WHITE)
+                      t.typeface = Typeface.DEFAULT
+                  }
+              }
+
+              private fun chipGroup(
+                  names: List<String>, selected: Int, onSel: (Int) -> Unit
+              ): Pair<LinearLayout, (Int) -> Unit> {
+                  val box = LinearLayout(this)
+                  box.orientation = LinearLayout.VERTICAL
+                  val chips = ArrayList<TextView>()
+                  val paint: (Int) -> Unit = { sel ->
+                      for (j in chips.indices) styleChip(chips[j], j == sel)
+                  }
+                  var row: LinearLayout? = null
+                  for (i in names.indices) {
+                      if (i % 2 == 0) {
+                          val r = LinearLayout(this)
+                          r.orientation = LinearLayout.HORIZONTAL
+                          val lp = LinearLayout.LayoutParams(-1, -2)
+                          lp.topMargin = dp(6)
+                          box.addView(r, lp)
+                          row = r
+                      }
+                      val t = TextView(this)
+                      t.text = names[i]
+                      t.gravity = Gravity.CENTER
+                      t.textSize = 14f
+                      t.setPadding(dp(8), dp(12), dp(8), dp(12))
+                      t.setOnClickListener { paint(i); onSel(i) }
+                      chips.add(t)
+                      val lp = LinearLayout.LayoutParams(0, -2, 1f)
+                      lp.setMargins(dp(3), 0, dp(3), 0)
+                      row!!.addView(t, lp)
+                  }
+                  paint(selected)
+                  return Pair(box, paint)
+              }
+
+              private fun slider(maxV: Int, start: Int, onChange: (Int) -> Unit): SeekBar {
+                  val s = SeekBar(this)
+                  s.max = maxV
+                  s.progress = start
+                  s.progressTintList = ColorStateList.valueOf(ACC)
+                  s.thumbTintList = ColorStateList.valueOf(ACC)
+                  s.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(sb: SeekBar?, p: Int, u: Boolean) { onChange(p) }
+                      override fun onStartTrackingTouch(sb: SeekBar?) {}
+                      override fun onStopTrackingTouch(sb: SeekBar?) {}
+                  })
+                  return s
+              }
+
+              private fun refreshStatus() {
+                  val cam = if (front) "фронтальная" else "основная"
+                  statusText.text = effectNames[effect] + " · " + paletteNames[palette] + " · " + cam
+              }
+
+              private fun openMenu(show: Boolean) {
+                  val v = if (show) View.VISIBLE else View.GONE
+                  scrim.visibility = v
+                  sheet.visibility = v
+              }
+
+              private fun buildSheet(): View {
+                  val content = LinearLayout(this)
+                  content.orientation = LinearLayout.VERTICAL
+                  content.setPadding(dp(20), dp(16), dp(20), dp(20))
+
+                  val head = LinearLayout(this)
+                  head.orientation = LinearLayout.HORIZONTAL
+                  head.gravity = Gravity.CENTER_VERTICAL
+                  val title = TextView(this)
+                  title.text = "Меню"
+                  title.setTextColor(Color.WHITE)
+                  title.textSize = 20f
+                  title.typeface = Typeface.DEFAULT_BOLD
+                  val close = TextView(this)
+                  close.text = "Закрыть"
+                  close.setTextColor(ACC)
+                  close.textSize = 14f
+                  close.setPadding(dp(8), dp(8), dp(0), dp(8))
+                  close.setOnClickListener { openMenu(false) }
+                  head.addView(title, LinearLayout.LayoutParams(0, -2, 1f))
+                  head.addView(close)
+                  content.addView(head)
+
+                  content.addView(sectionLabel("ЭФФЕКТ"))
+                  val fx = chipGroup(effectNames, effect) { effect = it; refreshStatus() }
+                  paintEffectChips = fx.second
+                  content.addView(fx.first)
+
+                  content.addView(sectionLabel("ЦВЕТА"))
+                  val pg = chipGroup(paletteNames, palette) { palette = it; refreshStatus() }
+                  content.addView(pg.first)
+
+                  val sizeLabel = sectionLabel("ДЕТАЛИЗАЦИЯ: " + cols + " пикселей по ширине")
+                  content.addView(sizeLabel)
+                  content.addView(slider(100, cols - 12) { p ->
+                      cols = 12 + p
+                      sizeLabel.text = "ДЕТАЛИЗАЦИЯ: " + cols + " пикселей по ширине"
+                  })
+
+                  val depthLabel = sectionLabel("СИЛА 3D-РЕЛЬЕФА")
+                  content.addView(depthLabel)
+                  content.addView(slider(100, (depthAmt / 1.6f * 100f).toInt()) { p ->
+                      depthAmt = p / 100f * 1.6f
+                  })
+
+                  content.addView(sectionLabel("ВИД"))
+                  val row = LinearLayout(this)
+                  row.orientation = LinearLayout.HORIZONTAL
+                  autoBtn = TextView(this)
+                  autoBtn.text = "Автовращение: выкл"
+                  autoBtn.gravity = Gravity.CENTER
+                  autoBtn.textSize = 14f
+                  autoBtn.setPadding(dp(8), dp(12), dp(8), dp(12))
+                  autoBtn.setTextColor(Color.WHITE)
+                  autoBtn.background = bgOf(CHIP, 14)
+                  autoBtn.setOnClickListener {
+                      auto = !auto
+                      autoBtn.text = if (auto) "Автовращение: вкл" else "Автовращение: выкл"
+                  }
+                  val reset = TextView(this)
+                  reset.text = "Сбросить вид"
+                  reset.gravity = Gravity.CENTER
+                  reset.textSize = 14f
+                  reset.setPadding(dp(8), dp(12), dp(8), dp(12))
+                  reset.setTextColor(Color.WHITE)
+                  reset.background = bgOf(CHIP, 14)
+                  reset.setOnClickListener { auto = false; yaw = 0f; pitch = 0f
+                      autoBtn.text = "Автовращение: выкл" }
+                  val lp1 = LinearLayout.LayoutParams(0, -2, 1f)
+                  lp1.setMargins(dp(3), dp(6), dp(3), 0)
+                  val lp2 = LinearLayout.LayoutParams(0, -2, 1f)
+                  lp2.setMargins(dp(3), dp(6), dp(3), 0)
+                  row.addView(autoBtn, lp1)
+                  row.addView(reset, lp2)
+                  content.addView(row)
+
+                  val hint = TextView(this)
+                  hint.text = "В 3D-режимах тяни пальцем по экрану, чтобы вращать. Двойной тап сбрасывает вид. " +
+                      "Рельеф строится по яркости картинки."
+                  hint.setTextColor(MUTED)
+                  hint.textSize = 12f
+                  hint.setPadding(0, dp(14), 0, 0)
+                  content.addView(hint)
+
+                  val scroll = ScrollView(this)
+                  scroll.addView(content)
+                  scroll.background = bgOf(PANEL, 24)
+                  scroll.visibility = View.GONE
+                  return scroll
+              }
+
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
-                  val d = resources.displayMetrics.density
-                  fun dp(v: Int) = (v * d).toInt()
 
                   pixelView = PixelView(this)
+                  pixelView.onDrag = { dx, dy ->
+                      yaw = (yaw + dx * 0.008f).coerceIn(-1.3f, 1.3f)
+                      pitch = (pitch + dy * 0.008f).coerceIn(-1.0f, 1.0f)
+                      if (auto) {
+                          auto = false
+                          autoBtn.text = "Автовращение: выкл"
+                      }
+                  }
+                  pixelView.onReset = { yaw = 0f; pitch = 0f }
 
-                  val label = TextView(this).apply {
-                      setTextColor(Color.WHITE); text = "Размер пикселя"
+                  val title = TextView(this)
+                  title.text = "PixelCam"
+                  title.setTextColor(Color.WHITE)
+                  title.textSize = 22f
+                  title.typeface = Typeface.DEFAULT_BOLD
+                  statusText = TextView(this)
+                  statusText.setTextColor(MUTED)
+                  statusText.textSize = 12f
+                  val left = LinearLayout(this)
+                  left.orientation = LinearLayout.VERTICAL
+                  left.addView(title)
+                  left.addView(statusText)
+
+                  timerText = TextView(this)
+                  timerText.setTextColor(Color.WHITE)
+                  timerText.textSize = 14f
+                  timerText.typeface = Typeface.DEFAULT_BOLD
+                  timerText.setPadding(dp(12), dp(6), dp(12), dp(6))
+                  timerText.background = bgOf(REC, 16)
+                  timerText.visibility = View.GONE
+
+                  val bars = LinearLayout(this)
+                  bars.orientation = LinearLayout.VERTICAL
+                  for (i in 0 until 3) {
+                      val bar = View(this)
+                      bar.setBackgroundColor(Color.WHITE)
+                      val lp = LinearLayout.LayoutParams(dp(18), dp(2))
+                      lp.topMargin = if (i == 0) 0 else dp(4)
+                      bars.addView(bar, lp)
                   }
-                  val seek = SeekBar(this).apply {
-                      max = 100; progress = cols - 8
-                      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                          override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) { cols = 8 + p }
-                          override fun onStartTrackingTouch(s: SeekBar?) {}
-                          override fun onStopTrackingTouch(s: SeekBar?) {}
-                      })
+                  val menuBtn = FrameLayout(this)
+                  menuBtn.background = bgOf(Color.parseColor("#99000000"), 24)
+                  menuBtn.addView(bars, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+                  menuBtn.setOnClickListener { openMenu(true) }
+
+                  val top = LinearLayout(this)
+                  top.orientation = LinearLayout.HORIZONTAL
+                  top.gravity = Gravity.CENTER_VERTICAL
+                  top.setPadding(dp(20), dp(12), dp(20), dp(8))
+                  top.addView(left, LinearLayout.LayoutParams(0, -2, 1f))
+                  val tlp = LinearLayout.LayoutParams(-2, -2)
+                  tlp.rightMargin = dp(10)
+                  top.addView(timerText, tlp)
+                  top.addView(menuBtn, LinearLayout.LayoutParams(dp(48), dp(48)))
+
+                  val camBtn = pill("Камера") { front = !front; startCamera(); refreshStatus() }
+                  val fxBtn = pill("Эффект") {
+                      effect = (effect + 1) % effectNames.size
+                      paintEffectChips?.invoke(effect)
+                      refreshStatus()
                   }
-                  val flip = Button(this).apply {
-                      text = "Камера"
-                      setOnClickListener { front = !front; startCamera() }
-                  }
-                  val pal = Button(this).apply {
-                      text = "Цвета: ${modeNames[0]}"
-                      setOnClickListener { mode = (mode + 1) % modeNames.size; text = "Цвета: ${modeNames[mode]}" }
-                  }
-                  val row = LinearLayout(this).apply {
-                      orientation = LinearLayout.HORIZONTAL
-                      addView(flip, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                      addView(pal, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                  }
-                  val panel = LinearLayout(this).apply {
-                      orientation = LinearLayout.VERTICAL
-                      setPadding(dp(16), dp(8), dp(16), dp(16))
-                      setBackgroundColor(Color.argb(160, 0, 0, 0))
-                      addView(label); addView(seek); addView(row)
-                  }
-                  val root = FrameLayout(this).apply {
-                      setBackgroundColor(Color.BLACK)
-                      fitsSystemWindows = true
-                      addView(pixelView, FrameLayout.LayoutParams(-1, -1))
-                      addView(panel, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
-                  }
+                  val ring = GradientDrawable()
+                  ring.setShape(GradientDrawable.OVAL)
+                  ring.setColor(Color.TRANSPARENT)
+                  ring.setStroke(dp(4), Color.WHITE)
+                  val recOuter = FrameLayout(this)
+                  recOuter.background = ring
+                  recInner = View(this)
+                  recInner.background = bgOf(REC, 0, true)
+                  recOuter.addView(recInner, FrameLayout.LayoutParams(dp(58), dp(58), Gravity.CENTER))
+                  recOuter.setOnClickListener { toggleRecording() }
+
+                  val lw = FrameLayout(this)
+                  lw.addView(camBtn, FrameLayout.LayoutParams(-2, -2, Gravity.START or Gravity.CENTER_VERTICAL))
+                  val rw = FrameLayout(this)
+                  rw.addView(fxBtn, FrameLayout.LayoutParams(-2, -2, Gravity.END or Gravity.CENTER_VERTICAL))
+                  val bottom = LinearLayout(this)
+                  bottom.orientation = LinearLayout.HORIZONTAL
+                  bottom.gravity = Gravity.CENTER_VERTICAL
+                  bottom.setPadding(dp(20), dp(10), dp(20), dp(24))
+                  bottom.addView(lw, LinearLayout.LayoutParams(0, -2, 1f))
+                  bottom.addView(recOuter, LinearLayout.LayoutParams(dp(78), dp(78)))
+                  bottom.addView(rw, LinearLayout.LayoutParams(0, -2, 1f))
+
+                  scrim = View(this)
+                  scrim.setBackgroundColor(Color.parseColor("#80000000"))
+                  scrim.visibility = View.GONE
+                  scrim.setOnClickListener { openMenu(false) }
+                  sheet = buildSheet()
+
+                  val root = FrameLayout(this)
+                  root.setBackgroundColor(Color.BLACK)
+                  root.fitsSystemWindows = true
+                  root.addView(pixelView, FrameLayout.LayoutParams(-1, -1))
+                  root.addView(top, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+                  root.addView(bottom, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+                  root.addView(scrim, FrameLayout.LayoutParams(-1, -1))
+                  val slp = FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM)
+                  slp.setMargins(dp(10), dp(60), dp(10), dp(10))
+                  root.addView(sheet, slp)
                   setContentView(root)
+
+                  refreshStatus()
 
                   if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
                       == PackageManager.PERMISSION_GRANTED) startCamera()
                   else permLauncher.launch(Manifest.permission.CAMERA)
+              }
+
+              override fun onStop() {
+                  super.onStop()
+                  if (recording) stopRecording()
+              }
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  exec.shutdown()
               }
 
               private fun startCamera() {
@@ -196,7 +682,14 @@ jobs:
                           .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                           .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                           .build()
-                      analysis.setAnalyzer(exec) { img -> try { process(img) } finally { img.close() } }
+                      analysis.setAnalyzer(exec) { img ->
+                          try {
+                              process(img)
+                          } catch (e: Exception) {
+                          } finally {
+                              img.close()
+                          }
+                      }
                       val sel = if (front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
                       try {
                           provider.unbindAll()
@@ -221,17 +714,21 @@ jobs:
                   val gw = cols
                   val gh = maxOf(1, (gw.toFloat() * rh / rw).toInt())
                   val mir = front
-                  val m = mode
-                  val out = IntArray(gw * gh)
+                  val m = palette
+                  val colors = IntArray(gw * gh)
+                  val lum = FloatArray(gw * gh)
                   val offs = floatArrayOf(0.25f, 0.75f)
 
                   for (gy in 0 until gh) {
                       for (gx in 0 until gw) {
-                          var r = 0; var g = 0; var b = 0
+                          var r = 0
+                          var g = 0
+                          var b = 0
                           for (oy in offs) for (ox in offs) {
                               val rx = ((gx + ox) * rw / gw).toInt().coerceIn(0, rw - 1)
                               val ry = ((gy + oy) * rh / gh).toInt().coerceIn(0, rh - 1)
-                              val sx: Int; val sy: Int
+                              val sx: Int
+                              val sy: Int
                               when (rot) {
                                   90 -> { sx = ry; sy = h - 1 - rx }
                                   180 -> { sx = w - 1 - rx; sy = h - 1 - ry }
@@ -244,17 +741,125 @@ jobs:
                               b += buf.get(i + 2).toInt() and 0xFF
                           }
                           r /= 4; g /= 4; b /= 4
+                          val l0 = (0.299 * r + 0.587 * g + 0.114 * b).toInt()
+                          var l = l0
                           if (m != 0) {
-                              var l = (0.299 * r + 0.587 * g + 0.114 * b).toInt()
                               if (m == 2) l = (l / 85) * 85
                               if (m == 3) { r = l / 5; g = l; b = l / 3 } else { r = l; g = l; b = l }
                           }
                           val dx = if (mir) gw - 1 - gx else gx
-                          out[gy * gw + dx] = Color.rgb(r, g, b)
+                          colors[gy * gw + dx] = Color.rgb(r, g, b)
+                          lum[gy * gw + dx] = l0 / 255f
                       }
                   }
-                  val bmp = Bitmap.createBitmap(out, gw, gh, Bitmap.Config.ARGB_8888)
+
+                  if (auto) {
+                      val t = System.currentTimeMillis() / 1000.0
+                      yaw = (sin(t * 0.9) * 0.7).toFloat()
+                      pitch = (sin(t * 0.6) * 0.25).toFloat()
+                  }
+
+                  val bmp = renderer.render(
+                      colors, lum, gw, gh, rw.toFloat() / rh,
+                      effect, depthAmt, yaw, pitch, palette
+                  )
+
+                  synchronized(recLock) {
+                      val s = recSurface
+                      if (recording && s != null) {
+                          try {
+                              val c = s.lockCanvas(null)
+                              c.drawBitmap(bmp, 0f, 0f, null)
+                              s.unlockCanvasAndPost(c)
+                          } catch (e: Exception) {
+                          }
+                      }
+                  }
+
                   pixelView.post { pixelView.show(bmp) }
+              }
+
+              private fun toggleRecording() {
+                  if (recording) stopRecording() else startRecording()
+              }
+
+              private fun startRecording() {
+                  try {
+                      val values = ContentValues()
+                      values.put(MediaStore.Video.Media.DISPLAY_NAME, "PixelCam_" + System.currentTimeMillis() + ".mp4")
+                      values.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                      values.put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/PixelCam")
+                      val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                      if (uri == null) {
+                          Toast.makeText(this, "Не удалось создать файл", Toast.LENGTH_LONG).show()
+                          return
+                      }
+                      val pfd = contentResolver.openFileDescriptor(uri, "w")
+                      if (pfd == null) {
+                          Toast.makeText(this, "Не удалось создать файл", Toast.LENGTH_LONG).show()
+                          return
+                      }
+                      val mr = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(this) else MediaRecorder()
+                      mr.setVideoSource(MediaRecorder.VideoSource.SURFACE)
+                      mr.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                      mr.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+                      mr.setVideoSize(BW, BH)
+                      mr.setVideoFrameRate(30)
+                      mr.setVideoEncodingBitRate(6000000)
+                      mr.setOutputFile(pfd.fileDescriptor)
+                      mr.prepare()
+                      val surf = mr.surface
+                      mr.start()
+                      synchronized(recLock) {
+                          recorder = mr
+                          recPfd = pfd
+                          recUri = uri
+                          recSurface = surf
+                          recording = true
+                      }
+                      recStart = System.currentTimeMillis()
+                      timerText.text = "● 00:00"
+                      timerText.visibility = View.VISIBLE
+                      recInner.background = bgOf(REC, 8)
+                      recInner.layoutParams = FrameLayout.LayoutParams(dp(30), dp(30), Gravity.CENTER)
+                      ui.postDelayed(tick, 500)
+                  } catch (e: Exception) {
+                      Toast.makeText(this, "Не удалось начать запись", Toast.LENGTH_LONG).show()
+                      synchronized(recLock) {
+                          recording = false
+                          recSurface = null
+                      }
+                  }
+              }
+
+              private fun stopRecording() {
+                  var mr: MediaRecorder? = null
+                  var pfd: ParcelFileDescriptor? = null
+                  var uri: Uri? = null
+                  synchronized(recLock) {
+                      recording = false
+                      recSurface = null
+                      mr = recorder
+                      pfd = recPfd
+                      uri = recUri
+                      recorder = null
+                      recPfd = null
+                      recUri = null
+                  }
+                  var ok = true
+                  try { mr?.stop() } catch (e: RuntimeException) { ok = false }
+                  try { mr?.release() } catch (e: Exception) { }
+                  try { pfd?.close() } catch (e: Exception) { }
+                  if (!ok) {
+                      uri?.let {
+                          try { contentResolver.delete(it, null, null) } catch (e: Exception) { }
+                      }
+                  }
+                  timerText.visibility = View.GONE
+                  recInner.background = bgOf(REC, 0, true)
+                  recInner.layoutParams = FrameLayout.LayoutParams(dp(58), dp(58), Gravity.CENTER)
+                  if (ok) Toast.makeText(this, "Видео сохранено: Movies/PixelCam", Toast.LENGTH_LONG).show()
+                  else Toast.makeText(this, "Слишком короткая запись, не сохранено", Toast.LENGTH_LONG).show()
               }
           }
           EOF
