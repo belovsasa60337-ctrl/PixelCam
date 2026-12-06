@@ -10,7 +10,7 @@ jobs:
 
       - name: Create app files
         run: |
-          mkdir -p app/src/main/java/com/example/pixelcam
+          mkdir -p app/src/main/java/com/example/pixelcam app/src/main/res/values app/src/main/res/mipmap-anydpi app/src/main/res/drawable
 
           cat > app/build.gradle.kts <<'EOF'
           plugins {
@@ -25,8 +25,8 @@ jobs:
                   applicationId = "com.example.pixelcam"
                   minSdk = 29
                   targetSdk = 34
-                  versionCode = 2
-                  versionName = "2.0"
+                  versionCode = 3
+                  versionName = "3.0"
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
@@ -41,6 +41,8 @@ jobs:
               implementation("androidx.camera:camera-core:1.3.4")
               implementation("androidx.camera:camera-camera2:1.3.4")
               implementation("androidx.camera:camera-lifecycle:1.3.4")
+              implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta4")
+              implementation("com.google.android.gms:play-services-tasks:18.1.0")
           }
           EOF
 
@@ -51,7 +53,9 @@ jobs:
               <uses-feature android:name="android.hardware.camera" android:required="false" />
 
               <application
-                  android:label="PixelCam"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher_round"
+                  android:label="VoxCam"
                   android:theme="@style/Theme.AppCompat.NoActionBar">
                   <activity
                       android:name=".MainActivity"
@@ -66,6 +70,60 @@ jobs:
           </manifest>
           EOF
 
+          cat > app/src/main/res/values/colors.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="ic_launcher_background">#12121C</color>
+          </resources>
+          EOF
+
+          cat > app/src/main/res/mipmap-anydpi/ic_launcher.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_launcher_background" />
+              <foreground android:drawable="@drawable/ic_launcher_foreground" />
+          </adaptive-icon>
+          EOF
+
+          cat > app/src/main/res/mipmap-anydpi/ic_launcher_round.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_launcher_background" />
+              <foreground android:drawable="@drawable/ic_launcher_foreground" />
+          </adaptive-icon>
+          EOF
+
+          cat > app/src/main/res/drawable/ic_launcher_foreground.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="#7CFFCB"
+                  android:pathData="M54,28 L76.5,41 L54,54 L31.5,41 Z" />
+              <path
+                  android:fillColor="#2FBF94"
+                  android:pathData="M31.5,41 L54,54 L54,80 L31.5,67 Z" />
+              <path
+                  android:fillColor="#FF4D7A"
+                  android:pathData="M54,54 L76.5,41 L76.5,67 L54,80 Z" />
+              <path
+                  android:fillColor="#12121C"
+                  android:pathData="M44,58 L54,64 L54,72 L44,66 Z" />
+              <path
+                  android:fillColor="#FFFFFF"
+                  android:pathData="M78,25 h5 v5 h-5 Z" />
+              <path
+                  android:fillColor="#7CFFCB"
+                  android:pathData="M24,72 h4 v4 h-4 Z" />
+              <path
+                  android:fillColor="#FF4D7A"
+                  android:pathData="M82,72 h4 v4 h-4 Z" />
+          </vector>
+          EOF
+
           cat > app/src/main/java/com/example/pixelcam/PixelView.kt <<'EOF'
           package com.example.pixelcam
 
@@ -76,6 +134,7 @@ jobs:
           import android.graphics.Paint
           import android.graphics.RectF
           import android.view.MotionEvent
+          import android.view.ScaleGestureDetector
           import android.view.View
 
           class PixelView(context: Context) : View(context) {
@@ -84,11 +143,23 @@ jobs:
               private val dst = RectF()
 
               var onDrag: ((Float, Float) -> Unit)? = null
+              var onZoom: ((Float) -> Unit)? = null
               var onReset: (() -> Unit)? = null
+              @Volatile var crisp = true
 
               private var lx = 0f
               private var ly = 0f
               private var lastTap = 0L
+
+              private val scaler = ScaleGestureDetector(
+                  context,
+                  object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                      override fun onScale(detector: ScaleGestureDetector): Boolean {
+                          onZoom?.invoke(detector.scaleFactor)
+                          return true
+                      }
+                  }
+              )
 
               init {
                   paint.isFilterBitmap = false
@@ -103,6 +174,7 @@ jobs:
               override fun onDraw(canvas: Canvas) {
                   canvas.drawColor(Color.BLACK)
                   val b = bmp ?: return
+                  paint.isFilterBitmap = !crisp
                   val scale = minOf(width.toFloat() / b.width, height.toFloat() / b.height)
                   val w = b.width * scale
                   val h = b.height * scale
@@ -111,6 +183,12 @@ jobs:
               }
 
               override fun onTouchEvent(e: MotionEvent): Boolean {
+                  scaler.onTouchEvent(e)
+                  if (e.pointerCount > 1 || scaler.isInProgress) {
+                      lx = e.x
+                      ly = e.y
+                      return true
+                  }
                   when (e.actionMasked) {
                       MotionEvent.ACTION_DOWN -> {
                           lx = e.x
@@ -130,6 +208,127 @@ jobs:
           }
           EOF
 
+          cat > app/src/main/java/com/example/pixelcam/DepthEstimator.kt <<'EOF'
+          package com.example.pixelcam
+
+          import kotlin.math.max
+
+          /**
+           * Строит карту глубины 0..1 по картинке. Если есть маска человека, человек выпуклый
+           * (как объёмная фигура), фон далеко. Без маски: яркость + центр ближе + детали.
+           */
+          class DepthEstimator {
+              private var prev: FloatArray? = null
+              private var lo = 0f
+              private var hi = 1f
+              private var started = false
+
+              @Volatile var subject = false
+
+              private fun clamp01(v: Float): Float = if (v < 0f) 0f else if (v > 1f) 1f else v
+
+              private fun smooth(a: Float, b: Float, x: Float): Float {
+                  val t = clamp01((x - a) / (b - a))
+                  return t * t * (3f - 2f * t)
+              }
+
+              private fun blur(src: FloatArray, gw: Int, gh: Int, r: Int): FloatArray {
+                  if (r <= 0) return src.copyOf()
+                  val tmp = FloatArray(src.size)
+                  val out = FloatArray(src.size)
+                  val inv = 1f / (2 * r + 1)
+                  for (y in 0 until gh) {
+                      val row = y * gw
+                      var sum = 0f
+                      for (k in -r..r) sum += src[row + k.coerceIn(0, gw - 1)]
+                      for (x in 0 until gw) {
+                          tmp[row + x] = sum * inv
+                          val addX = if (x + r + 1 > gw - 1) gw - 1 else x + r + 1
+                          val subX = if (x - r < 0) 0 else x - r
+                          sum += src[row + addX] - src[row + subX]
+                      }
+                  }
+                  for (x in 0 until gw) {
+                      var sum = 0f
+                      for (k in -r..r) sum += tmp[k.coerceIn(0, gh - 1) * gw + x]
+                      for (y in 0 until gh) {
+                          out[y * gw + x] = sum * inv
+                          val addY = if (y + r + 1 > gh - 1) gh - 1 else y + r + 1
+                          val subY = if (y - r < 0) 0 else y - r
+                          sum += tmp[addY * gw + x] - tmp[subY * gw + x]
+                      }
+                  }
+                  return out
+              }
+
+              fun estimate(lum: FloatArray, mask: FloatArray?, gw: Int, gh: Int): FloatArray {
+                  val n = gw * gh
+                  val ls = blur(lum, gw, gh, 1)
+                  val ll = blur(lum, gw, gh, max(3, gw / 14))
+
+                  var cmin = 1f
+                  var cmax = 0f
+                  for (v in ls) {
+                      if (v < cmin) cmin = v
+                      if (v > cmax) cmax = v
+                  }
+                  if (!started) {
+                      lo = cmin
+                      hi = cmax
+                      started = true
+                  } else {
+                      lo += (cmin - lo) * 0.1f
+                      hi += (cmax - hi) * 0.1f
+                  }
+                  val span = max(0.08f, hi - lo)
+
+                  var cover = 0f
+                  if (mask != null) {
+                      for (v in mask) cover += v
+                      cover /= n
+                  }
+                  val useMask = mask != null && cover > 0.03f && cover < 0.97f
+                  subject = useMask
+
+                  val d = FloatArray(n)
+                  if (useMask && mask != null) {
+                      val m1 = blur(mask, gw, gh, 1)
+                      val rr = max(2, gw / 12)
+                      val big = blur(blur(mask, gw, gh, rr), gw, gh, rr)
+                      var bmax = 0.001f
+                      for (v in big) if (v > bmax) bmax = v
+                      for (i in 0 until n) {
+                          val norm = clamp01((ls[i] - lo) / span)
+                          val det = clamp01(0.5f + (ls[i] - ll[i]) * 3f)
+                          val sub = 0.22f + 0.50f * (big[i] / bmax) + 0.16f * norm + 0.12f * det
+                          val bgv = 0.02f + 0.10f * norm
+                          val m = smooth(0.35f, 0.65f, m1[i])
+                          d[i] = bgv + (sub - bgv) * m
+                      }
+                  } else {
+                      for (gy in 0 until gh) {
+                          val ny = (gy + 0.5f) / gh * 2f - 1f
+                          for (gx in 0 until gw) {
+                              val i = gy * gw + gx
+                              val nx = (gx + 0.5f) / gw * 2f - 1f
+                              val cp = clamp01(1f - (nx * nx + ny * ny) * 0.65f)
+                              val norm = clamp01((ls[i] - lo) / span)
+                              val det = clamp01(0.5f + (ls[i] - ll[i]) * 3f)
+                              d[i] = 0.45f * norm + 0.30f * cp + 0.15f * det + 0.10f * ((gy + 0.5f) / gh)
+                          }
+                      }
+                  }
+
+                  val p = prev
+                  if (p != null && p.size == n) {
+                      for (i in 0 until n) d[i] = p[i] * 0.5f + d[i] * 0.5f
+                  }
+                  prev = d.copyOf()
+                  return d
+              }
+          }
+          EOF
+
           cat > app/src/main/java/com/example/pixelcam/Renderer.kt <<'EOF'
           package com.example.pixelcam
 
@@ -137,10 +336,18 @@ jobs:
           import android.graphics.Color
           import kotlin.math.ceil
           import kotlin.math.cos
+          import kotlin.math.floor
           import kotlin.math.max
           import kotlin.math.min
           import kotlin.math.sin
+          import kotlin.math.sqrt
 
+          /**
+           * Программный 3D-рендер сетки глубины: треугольники, z-буфер, освещение с бликами,
+           * обрыв сетки на резких перепадах глубины.
+           * effect 0..3: режимы прошлой версии (пиксели, 3D цвет, 3D глина, 3D точки, рельеф по яркости).
+           * effect 4..7: новые режимы-сетка (объём, объём глина, глубина, сетка).
+           */
           class Renderer(private val w: Int, private val h: Int) {
               private val pix = IntArray(w * h)
               private val zb = FloatArray(w * h)
@@ -150,23 +357,39 @@ jobs:
               )
               private var cur = 0
               private var prevH: FloatArray? = null
-              private val bg = Color.rgb(10, 10, 15)
+              private val bgOld = Color.rgb(10, 10, 15)
+
+              private var sx = FloatArray(0)
+              private var sy = FloatArray(0)
+              private var sz = FloatArray(0)
+              private var vr = FloatArray(0)
+              private var vg = FloatArray(0)
+              private var vb = FloatArray(0)
+
+              private var tr = 0f
+              private var tg = 0f
+              private var tb = 0f
 
               fun render(
-                  colors: IntArray, lum: FloatArray, gw: Int, gh: Int, aspect: Float,
-                  effect: Int, depth: Float, yaw: Float, pitch: Float, palette: Int
+                  colors: IntArray, lum: FloatArray, depth: FloatArray, gw: Int, gh: Int, aspect: Float,
+                  effect: Int, strength: Float, yaw: Float, pitch: Float, zoom: Float,
+                  palette: Int, tear: Float
               ): Bitmap {
-                  val p = prevH
-                  if (p != null && p.size == lum.size) {
-                      for (i in lum.indices) lum[i] = p[i] * 0.5f + lum[i] * 0.5f
-                  }
-                  prevH = lum.copyOf()
-
-                  java.util.Arrays.fill(pix, bg)
-                  if (effect == 0) {
-                      drawFlat(colors, gw, gh)
+                  if (effect <= 3) {
+                      val p = prevH
+                      if (p != null && p.size == lum.size) {
+                          for (i in lum.indices) lum[i] = p[i] * 0.5f + lum[i] * 0.5f
+                      }
+                      prevH = lum.copyOf()
+                      java.util.Arrays.fill(pix, bgOld)
+                      if (effect == 0) {
+                          drawFlat(colors, gw, gh)
+                      } else {
+                          drawSplat(colors, lum, gw, gh, aspect, effect, strength, yaw, pitch, zoom, palette)
+                      }
                   } else {
-                      draw3d(colors, lum, gw, gh, aspect, effect, depth, yaw, pitch, palette)
+                      fillBackground()
+                      draw3d(colors, depth, gw, gh, aspect, effect - 3, strength, yaw, pitch, zoom, palette, tear)
                   }
                   val b = bmps[cur]
                   b.setPixels(pix, 0, w, 0, 0, w, h)
@@ -174,24 +397,10 @@ jobs:
                   return b
               }
 
-              private fun drawFlat(colors: IntArray, gw: Int, gh: Int) {
-                  val scale = min(w.toFloat() / gw, h.toFloat() / gh)
-                  val dw = (gw * scale).toInt()
-                  val dh = (gh * scale).toInt()
-                  val ox = (w - dw) / 2
-                  val oy = (h - dh) / 2
-                  for (y in 0 until dh) {
-                      val gy = min(gh - 1, (y / scale).toInt())
-                      for (x in 0 until dw) {
-                          val gx = min(gw - 1, (x / scale).toInt())
-                          pix[(oy + y) * w + ox + x] = colors[gy * gw + gx]
-                      }
-                  }
-              }
-
-              private fun draw3d(
+              /** Рельеф прошлой версии: точки-квадраты по яркости. effect: 1 цвет, 2 глина, 3 точки. */
+              private fun drawSplat(
                   colors: IntArray, lum: FloatArray, gw: Int, gh: Int, aspect: Float,
-                  effect: Int, depth: Float, yaw: Float, pitch: Float, palette: Int
+                  effect: Int, depth: Float, yaw: Float, pitch: Float, zoom: Float, palette: Int
               ) {
                   java.util.Arrays.fill(zb, -1e9f)
                   val cosY = cos(yaw)
@@ -199,7 +408,7 @@ jobs:
                   val cosP = cos(pitch)
                   val sinP = sin(pitch)
                   val dist = 3.2f
-                  val base = min(w * 0.5f / aspect, h * 0.5f) * 0.92f
+                  val base = min(w * 0.5f / aspect, h * 0.5f) * 0.92f * zoom
                   val f = base * dist
                   val cell = 2f / gh
                   val sizeK = if (effect == 3) 0.45f else 1.15f
@@ -257,6 +466,287 @@ jobs:
                       }
                   }
               }
+
+              private fun fillBackground() {
+                  for (y in 0 until h) {
+                      val t = y / (h - 1f)
+                      val c = Color.rgb((10 + 12 * t).toInt(), (10 + 12 * t).toInt(), (16 + 20 * t).toInt())
+                      java.util.Arrays.fill(pix, y * w, (y + 1) * w, c)
+                  }
+              }
+
+              private fun drawFlat(colors: IntArray, gw: Int, gh: Int) {
+                  val scale = min(w.toFloat() / gw, h.toFloat() / gh)
+                  val dw = (gw * scale).toInt()
+                  val dh = (gh * scale).toInt()
+                  val ox = (w - dw) / 2
+                  val oy = (h - dh) / 2
+                  for (y in 0 until dh) {
+                      val gy = min(gh - 1, (y / scale).toInt())
+                      for (x in 0 until dw) {
+                          val gx = min(gw - 1, (x / scale).toInt())
+                          pix[(oy + y) * w + ox + x] = colors[gy * gw + gx]
+                      }
+                  }
+              }
+
+              private fun turbo(t0: Float) {
+                  val t = if (t0 < 0f) 0f else if (t0 > 1f) 1f else t0
+                  var r = 0.13572138f + t * (4.61539260f + t * (-42.66032258f + t * (132.13108234f + t * (-152.94239396f + t * 59.28637943f))))
+                  var g = 0.09140261f + t * (2.19418839f + t * (4.84296658f + t * (-14.18503333f + t * (4.27729857f + t * 2.82956604f))))
+                  var b = 0.10667330f + t * (12.64194608f + t * (-60.58204836f + t * (110.36276771f + t * (-89.90310912f + t * 27.34824973f))))
+                  if (r < 0f) r = 0f
+                  if (r > 1f) r = 1f
+                  if (g < 0f) g = 0f
+                  if (g > 1f) g = 1f
+                  if (b < 0f) b = 0f
+                  if (b > 1f) b = 1f
+                  tr = r * 255f
+                  tg = g * 255f
+                  tb = b * 255f
+              }
+
+              private fun pack(r: Float, g: Float, b: Float): Int {
+                  val ri = if (r < 0f) 0 else if (r > 255f) 255 else r.toInt()
+                  val gi = if (g < 0f) 0 else if (g > 255f) 255 else g.toInt()
+                  val bi = if (b < 0f) 0 else if (b > 255f) 255 else b.toInt()
+                  return (0xFF shl 24) or (ri shl 16) or (gi shl 8) or bi
+              }
+
+              private fun draw3d(
+                  colors: IntArray, depth: FloatArray, gw: Int, gh: Int, aspect: Float,
+                  effect: Int, strength: Float, yaw: Float, pitch: Float, zoom: Float,
+                  palette: Int, tear: Float
+              ) {
+                  val n = gw * gh
+                  if (sx.size < n) {
+                      sx = FloatArray(n)
+                      sy = FloatArray(n)
+                      sz = FloatArray(n)
+                      vr = FloatArray(n)
+                      vg = FloatArray(n)
+                      vb = FloatArray(n)
+                  }
+                  java.util.Arrays.fill(zb, -1e9f)
+
+                  val cosY = cos(yaw)
+                  val sinY = sin(yaw)
+                  val cosP = cos(pitch)
+                  val sinP = sin(pitch)
+                  val dist = 3.2f
+                  val base = min(w * 0.5f / aspect, h * 0.5f) * 0.92f * zoom
+                  val f = base * dist
+                  val cw = 2f * aspect / gw
+                  val ch = 2f / gh
+
+                  val ll = sqrt(0.4f * 0.4f + 0.5f * 0.5f + 0.75f * 0.75f)
+                  val lx = -0.4f / ll
+                  val ly = -0.5f / ll
+                  val lz = 0.75f / ll
+                  val hzr = lz + 1f
+                  val hl = sqrt(lx * lx + ly * ly + hzr * hzr)
+                  val hx = lx / hl
+                  val hy = ly / hl
+                  val hz = hzr / hl
+
+                  for (gy in 0 until gh) {
+                      val yl = max(0, gy - 1)
+                      val yh = min(gh - 1, gy + 1)
+                      for (gx in 0 until gw) {
+                          val i = gy * gw + gx
+                          val xl = max(0, gx - 1)
+                          val xh = min(gw - 1, gx + 1)
+                          val d0 = depth[i]
+                          val z = (d0 - 0.5f) * strength
+                          val x = ((gx + 0.5f) / gw - 0.5f) * 2f * aspect
+                          val y = ((gy + 0.5f) / gh - 0.5f) * 2f
+
+                          val x1 = x * cosY + z * sinY
+                          val z1 = -x * sinY + z * cosY
+                          val y2 = y * cosP - z1 * sinP
+                          val z2 = y * sinP + z1 * cosP
+                          var wv = dist - z2
+                          if (wv < 0.5f) wv = 0.5f
+                          val k = f / wv
+                          sx[i] = w * 0.5f + x1 * k
+                          sy[i] = h * 0.5f + y2 * k
+                          sz[i] = z2
+
+                          val zx = (depth[gy * gw + xh] - depth[gy * gw + xl]) * strength * 0.7f / ((xh - xl) * cw)
+                          val zy = (depth[yh * gw + gx] - depth[yl * gw + gx]) * strength * 0.7f / ((yh - yl) * ch)
+                          val nl = sqrt(zx * zx + zy * zy + 1f)
+                          val nx = -zx / nl
+                          val ny = -zy / nl
+                          val nz = 1f / nl
+                          val nx1 = nx * cosY + nz * sinY
+                          val nz1 = -nx * sinY + nz * cosY
+                          val ny2 = ny * cosP - nz1 * sinP
+                          val nz2 = ny * sinP + nz1 * cosP
+
+                          var lam = nx1 * lx + ny2 * ly + nz2 * lz
+                          if (lam < 0f) lam = 0f
+                          var nh = nx1 * hx + ny2 * hy + nz2 * hz
+                          if (nh < 0f) nh = 0f
+                          val s2 = nh * nh
+                          val s4 = s2 * s2
+                          val s8 = s4 * s4
+                          val s16 = s8 * s8
+                          val spec = s16 * s8
+                          var rim = 1f - (if (nz2 < 0f) 0f else nz2)
+                          rim = rim * rim * rim
+
+                          val c = colors[i]
+                          val cr = ((c shr 16) and 0xFF).toFloat()
+                          val cg = ((c shr 8) and 0xFF).toFloat()
+                          val cb = (c and 0xFF).toFloat()
+
+                          if (effect == 2) {
+                              val sh = 0.16f + 0.95f * lam
+                              if (palette == 3) {
+                                  vr[i] = 110f * sh + spec * 110f + rim * 45f
+                                  vg[i] = 240f * sh + spec * 110f + rim * 95f
+                                  vb[i] = 140f * sh + spec * 110f + rim * 75f
+                              } else {
+                                  vr[i] = 228f * sh + spec * 120f + rim * 45f
+                                  vg[i] = 228f * sh + spec * 120f + rim * 95f
+                                  vb[i] = 228f * sh + spec * 120f + rim * 75f
+                              }
+                          } else if (effect == 3) {
+                              turbo(d0)
+                              val sh = 0.6f + 0.5f * lam
+                              vr[i] = tr * sh + spec * 30f
+                              vg[i] = tg * sh + spec * 30f
+                              vb[i] = tb * sh + spec * 30f
+                          } else if (effect == 4) {
+                              turbo(d0)
+                              val sh = 0.9f + 0.3f * lam
+                              vr[i] = tr * sh
+                              vg[i] = tg * sh
+                              vb[i] = tb * sh
+                          } else {
+                              val sh = if (effect == 5) 0.85f + 0.3f * lam else 0.72f + 0.40f * lam
+                              vr[i] = cr * sh + spec * 35f + rim * 45f
+                              vg[i] = cg * sh + spec * 35f + rim * 95f
+                              vb[i] = cb * sh + spec * 35f + rim * 75f
+                          }
+                      }
+                  }
+
+                  if (effect == 5) {
+                      for (i in 0 until n) {
+                          var wv = dist - sz[i]
+                          if (wv < 0.5f) wv = 0.5f
+                          val k = f / wv
+                          var s = ceil(ch * k * 0.62f).toInt()
+                          if (s < 1) s = 1
+                          val x0 = (sx[i] - s / 2f).toInt()
+                          val y0 = (sy[i] - s / 2f).toInt()
+                          val xs = max(0, x0)
+                          val xe = min(w, x0 + s)
+                          val ys = max(0, y0)
+                          val ye = min(h, y0 + s)
+                          val col = pack(vr[i], vg[i], vb[i])
+                          val zz = sz[i]
+                          for (yy in ys until ye) {
+                              val row = yy * w
+                              for (xx in xs until xe) {
+                                  if (zz > zb[row + xx]) {
+                                      zb[row + xx] = zz
+                                      pix[row + xx] = col
+                                  }
+                              }
+                          }
+                      }
+                  } else {
+                      val wire = effect == 4
+                      for (gy in 0 until gh - 1) {
+                          for (gx in 0 until gw - 1) {
+                              val a = gy * gw + gx
+                              val b = a + 1
+                              val c = a + gw
+                              val d = c + 1
+                              tri(a, b, c, wire, depth, tear)
+                              tri(b, d, c, wire, depth, tear)
+                          }
+                      }
+                  }
+              }
+
+              private fun tri(a: Int, b: Int, c: Int, wire: Boolean, depth: FloatArray, tear: Float) {
+                  val da = depth[a]
+                  val db = depth[b]
+                  val dc = depth[c]
+                  val mx = max(da, max(db, dc))
+                  val mn = min(da, min(db, dc))
+                  if (mx - mn > tear) return
+
+                  val x0 = sx[a]
+                  val y0 = sy[a]
+                  val x1 = sx[b]
+                  val y1 = sy[b]
+                  val x2 = sx[c]
+                  val y2 = sy[c]
+                  val area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)
+                  if (area > -0.05f && area < 0.05f) return
+
+                  var minX = floor(min(x0, min(x1, x2))).toInt()
+                  if (minX < 0) minX = 0
+                  var maxX = ceil(max(x0, max(x1, x2))).toInt()
+                  if (maxX > w - 1) maxX = w - 1
+                  var minY = floor(min(y0, min(y1, y2))).toInt()
+                  if (minY < 0) minY = 0
+                  var maxY = ceil(max(y0, max(y1, y2))).toInt()
+                  if (maxY > h - 1) maxY = h - 1
+                  if (minX > maxX || minY > maxY) return
+
+                  val inv = 1f / area
+                  val z0 = sz[a]
+                  val z1 = sz[b]
+                  val z2 = sz[c]
+                  val r0 = vr[a]
+                  val r1 = vr[b]
+                  val r2 = vr[c]
+                  val g0 = vg[a]
+                  val g1 = vg[b]
+                  val g2 = vg[c]
+                  val b0 = vb[a]
+                  val b1 = vb[b]
+                  val b2 = vb[c]
+
+                  for (py in minY..maxY) {
+                      val fy = py + 0.5f
+                      val row = py * w
+                      for (px in minX..maxX) {
+                          val fx = px + 0.5f
+                          val w0 = ((x1 - fx) * (y2 - fy) - (x2 - fx) * (y1 - fy)) * inv
+                          if (w0 < -0.001f) continue
+                          val w1 = ((x2 - fx) * (y0 - fy) - (x0 - fx) * (y2 - fy)) * inv
+                          if (w1 < -0.001f) continue
+                          val w2 = 1f - w0 - w1
+                          if (w2 < -0.001f) continue
+                          val z = w0 * z0 + w1 * z1 + w2 * z2
+                          val idx = row + px
+                          if (z <= zb[idx]) continue
+                          zb[idx] = z
+                          var rr = w0 * r0 + w1 * r1 + w2 * r2
+                          var gg = w0 * g0 + w1 * g1 + w2 * g2
+                          var bb = w0 * b0 + w1 * b1 + w2 * b2
+                          if (wire) {
+                              val mb = min(w0, min(w1, w2))
+                              if (mb > 0.2f) {
+                                  rr *= 0.10f
+                                  gg *= 0.10f
+                                  bb *= 0.10f
+                              } else {
+                                  rr *= 1.25f
+                                  gg *= 1.25f
+                                  bb *= 1.25f
+                              }
+                          }
+                          pix[idx] = pack(rr, gg, bb)
+                      }
+                  }
+              }
           }
           EOF
 
@@ -269,6 +759,7 @@ jobs:
           import android.content.res.ColorStateList
           import android.graphics.Bitmap
           import android.graphics.Color
+          import android.graphics.Matrix
           import android.graphics.Typeface
           import android.graphics.drawable.GradientDrawable
           import android.media.MediaRecorder
@@ -295,10 +786,17 @@ jobs:
           import androidx.camera.core.ImageProxy
           import androidx.camera.lifecycle.ProcessCameraProvider
           import androidx.core.content.ContextCompat
+          import com.google.mlkit.vision.common.InputImage
+          import com.google.mlkit.vision.segmentation.Segmentation
+          import com.google.mlkit.vision.segmentation.Segmenter
+          import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
           import java.util.concurrent.Executors
+          import java.util.concurrent.atomic.AtomicBoolean
           import kotlin.math.sin
 
           class MainActivity : AppCompatActivity() {
+
+              private class MaskBox(val d: FloatArray, val w: Int, val h: Int)
 
               private val BW = 540
               private val BH = 960
@@ -309,7 +807,7 @@ jobs:
               private val CHIP = Color.parseColor("#2B2B3A")
               private val MUTED = Color.parseColor("#9AA0B4")
 
-              private val effectNames = listOf("Пиксели", "3D цвет", "3D глина", "3D точки")
+              private val effectNames = listOf("Пиксели", "3D цвет", "3D глина", "3D точки", "Объём", "Объём глина", "Глубина", "Сетка")
               private val paletteNames = listOf("Цвет", "Ч/Б", "4 уровня", "Ретро")
 
               private lateinit var pixelView: PixelView
@@ -317,13 +815,21 @@ jobs:
               private lateinit var timerText: TextView
               private lateinit var recInner: View
               private lateinit var autoBtn: TextView
+              private lateinit var segBtn: TextView
+              private lateinit var sizeLabel: TextView
+              private lateinit var sizeSeek: SeekBar
               private lateinit var sheet: View
               private lateinit var scrim: View
               private var paintEffectChips: ((Int) -> Unit)? = null
 
               private val renderer = Renderer(BW, BH)
+              private val estimator = DepthEstimator()
               private val exec = Executors.newSingleThreadExecutor()
               private val ui = Handler(Looper.getMainLooper())
+
+              private var segmenter: Segmenter? = null
+              private val segBusy = AtomicBoolean(false)
+              @Volatile private var maskBox: MaskBox? = null
 
               @Volatile private var cols = 40
               @Volatile private var palette = 0
@@ -331,8 +837,13 @@ jobs:
               @Volatile private var depthAmt = 0.8f
               @Volatile private var yaw = 0f
               @Volatile private var pitch = 0f
+              @Volatile private var zoom = 1f
               @Volatile private var auto = false
               @Volatile private var front = true
+              @Volatile private var segOn = true
+
+              private var viewYaw = 0f
+              private var viewPitch = 0f
 
               private val recLock = Any()
               @Volatile private var recording = false
@@ -449,6 +960,23 @@ jobs:
                   return s
               }
 
+              private fun toggleBox(t: String): TextView {
+                  val v = TextView(this)
+                  v.text = t
+                  v.gravity = Gravity.CENTER
+                  v.textSize = 14f
+                  v.setPadding(dp(8), dp(12), dp(8), dp(12))
+                  v.setTextColor(Color.WHITE)
+                  v.background = bgOf(CHIP, 14)
+                  return v
+              }
+
+              private fun applyEffect(i: Int) {
+                  effect = i
+                  sizeSeek.progress = (if (i <= 3) 40 else 90) - 12
+                  refreshStatus()
+              }
+
               private fun refreshStatus() {
                   val cam = if (front) "фронтальная" else "основная"
                   statusText.text = effectNames[effect] + " · " + paletteNames[palette] + " · " + cam
@@ -484,7 +1012,7 @@ jobs:
                   content.addView(head)
 
                   content.addView(sectionLabel("ЭФФЕКТ"))
-                  val fx = chipGroup(effectNames, effect) { effect = it; refreshStatus() }
+                  val fx = chipGroup(effectNames, effect) { applyEffect(it) }
                   paintEffectChips = fx.second
                   content.addView(fx.first)
 
@@ -492,15 +1020,15 @@ jobs:
                   val pg = chipGroup(paletteNames, palette) { palette = it; refreshStatus() }
                   content.addView(pg.first)
 
-                  val sizeLabel = sectionLabel("ДЕТАЛИЗАЦИЯ: " + cols + " пикселей по ширине")
+                  sizeLabel = sectionLabel("ДЕТАЛИЗАЦИЯ: " + cols + " колонок")
                   content.addView(sizeLabel)
-                  content.addView(slider(100, cols - 12) { p ->
+                  sizeSeek = slider(128, cols - 12) { p ->
                       cols = 12 + p
-                      sizeLabel.text = "ДЕТАЛИЗАЦИЯ: " + cols + " пикселей по ширине"
-                  })
+                      sizeLabel.text = "ДЕТАЛИЗАЦИЯ: " + cols + " колонок"
+                  }
+                  content.addView(sizeSeek)
 
-                  val depthLabel = sectionLabel("СИЛА 3D-РЕЛЬЕФА")
-                  content.addView(depthLabel)
+                  content.addView(sectionLabel("СИЛА 3D-РЕЛЬЕФА"))
                   content.addView(slider(100, (depthAmt / 1.6f * 100f).toInt()) { p ->
                       depthAmt = p / 100f * 1.6f
                   })
@@ -508,26 +1036,19 @@ jobs:
                   content.addView(sectionLabel("ВИД"))
                   val row = LinearLayout(this)
                   row.orientation = LinearLayout.HORIZONTAL
-                  autoBtn = TextView(this)
-                  autoBtn.text = "Автовращение: выкл"
-                  autoBtn.gravity = Gravity.CENTER
-                  autoBtn.textSize = 14f
-                  autoBtn.setPadding(dp(8), dp(12), dp(8), dp(12))
-                  autoBtn.setTextColor(Color.WHITE)
-                  autoBtn.background = bgOf(CHIP, 14)
+                  autoBtn = toggleBox("Автовращение: выкл")
                   autoBtn.setOnClickListener {
                       auto = !auto
                       autoBtn.text = if (auto) "Автовращение: вкл" else "Автовращение: выкл"
                   }
-                  val reset = TextView(this)
-                  reset.text = "Сбросить вид"
-                  reset.gravity = Gravity.CENTER
-                  reset.textSize = 14f
-                  reset.setPadding(dp(8), dp(12), dp(8), dp(12))
-                  reset.setTextColor(Color.WHITE)
-                  reset.background = bgOf(CHIP, 14)
-                  reset.setOnClickListener { auto = false; yaw = 0f; pitch = 0f
-                      autoBtn.text = "Автовращение: выкл" }
+                  val reset = toggleBox("Сбросить вид")
+                  reset.setOnClickListener {
+                      auto = false
+                      yaw = 0f
+                      pitch = 0f
+                      zoom = 1f
+                      autoBtn.text = "Автовращение: выкл"
+                  }
                   val lp1 = LinearLayout.LayoutParams(0, -2, 1f)
                   lp1.setMargins(dp(3), dp(6), dp(3), 0)
                   val lp2 = LinearLayout.LayoutParams(0, -2, 1f)
@@ -536,9 +1057,18 @@ jobs:
                   row.addView(reset, lp2)
                   content.addView(row)
 
+                  segBtn = toggleBox("Вырезать человека: вкл")
+                  segBtn.setOnClickListener {
+                      segOn = !segOn
+                      segBtn.text = if (segOn) "Вырезать человека: вкл" else "Вырезать человека: выкл"
+                  }
+                  val lp3 = LinearLayout.LayoutParams(-1, -2)
+                  lp3.setMargins(dp(3), dp(6), dp(3), 0)
+                  content.addView(segBtn, lp3)
+
                   val hint = TextView(this)
-                  hint.text = "В 3D-режимах тяни пальцем по экрану, чтобы вращать. Двойной тап сбрасывает вид. " +
-                      "Рельеф строится по яркости картинки."
+                  hint.text = "В 3D тяни пальцем, чтобы вращать. Два пальца: приближение. Двойной тап: сброс вида. " +
+                      "Режимы «Объём», «Глубина» и «Сетка» вырезают человека, при хорошем свете лучше."
                   hint.setTextColor(MUTED)
                   hint.textSize = 12f
                   hint.setPadding(0, dp(14), 0, 0)
@@ -554,19 +1084,29 @@ jobs:
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
 
+                  try {
+                      val opts = SelfieSegmenterOptions.Builder()
+                          .setDetectorMode(SelfieSegmenterOptions.STREAM_MODE)
+                          .build()
+                      segmenter = Segmentation.getClient(opts)
+                  } catch (e: Exception) {
+                      segmenter = null
+                  }
+
                   pixelView = PixelView(this)
                   pixelView.onDrag = { dx, dy ->
-                      yaw = (yaw + dx * 0.008f).coerceIn(-1.3f, 1.3f)
-                      pitch = (pitch + dy * 0.008f).coerceIn(-1.0f, 1.0f)
+                      yaw = (yaw + dx * 0.008f).coerceIn(-1.5f, 1.5f)
+                      pitch = (pitch + dy * 0.008f).coerceIn(-1.1f, 1.1f)
                       if (auto) {
                           auto = false
                           autoBtn.text = "Автовращение: выкл"
                       }
                   }
-                  pixelView.onReset = { yaw = 0f; pitch = 0f }
+                  pixelView.onZoom = { fct -> zoom = (zoom * fct).coerceIn(0.6f, 3f) }
+                  pixelView.onReset = { yaw = 0f; pitch = 0f; zoom = 1f }
 
                   val title = TextView(this)
-                  title.text = "PixelCam"
+                  title.text = "VoxCam"
                   title.setTextColor(Color.WHITE)
                   title.textSize = 22f
                   title.typeface = Typeface.DEFAULT_BOLD
@@ -612,9 +1152,8 @@ jobs:
 
                   val camBtn = pill("Камера") { front = !front; startCamera(); refreshStatus() }
                   val fxBtn = pill("Эффект") {
-                      effect = (effect + 1) % effectNames.size
+                      applyEffect((effect + 1) % effectNames.size)
                       paintEffectChips?.invoke(effect)
-                      refreshStatus()
                   }
                   val ring = GradientDrawable()
                   ring.setShape(GradientDrawable.OVAL)
@@ -672,6 +1211,7 @@ jobs:
               override fun onDestroy() {
                   super.onDestroy()
                   exec.shutdown()
+                  try { segmenter?.close() } catch (e: Exception) { }
               }
 
               private fun startCamera() {
@@ -700,6 +1240,53 @@ jobs:
                   }, ContextCompat.getMainExecutor(this))
               }
 
+              private fun requestMask(img: ImageProxy, rot: Int) {
+                  val seg = segmenter ?: return
+                  if (!segBusy.compareAndSet(false, true)) return
+                  try {
+                      val raw = img.toBitmap()
+                      val sw = 192
+                      val sh = maxOf(1, sw * raw.height / raw.width)
+                      val small = Bitmap.createScaledBitmap(raw, sw, sh, true)
+                      val up = if (rot == 0) {
+                          small
+                      } else {
+                          val mx = Matrix()
+                          mx.postRotate(rot.toFloat())
+                          Bitmap.createBitmap(small, 0, 0, small.width, small.height, mx, true)
+                      }
+                      seg.process(InputImage.fromBitmap(up, 0))
+                          .addOnSuccessListener { m ->
+                              try {
+                                  val buf = m.buffer
+                                  buf.rewind()
+                                  val n = m.width * m.height
+                                  val arr = FloatArray(n)
+                                  for (i in 0 until n) arr[i] = buf.getFloat(i * 4)
+                                  maskBox = MaskBox(arr, m.width, m.height)
+                              } catch (e: Exception) {
+                              }
+                              segBusy.set(false)
+                          }
+                          .addOnFailureListener { segBusy.set(false) }
+                  } catch (e: Exception) {
+                      segBusy.set(false)
+                  }
+              }
+
+              private fun sampleMask(mb: MaskBox, gw: Int, gh: Int, mir: Boolean): FloatArray {
+                  val out = FloatArray(gw * gh)
+                  for (gy in 0 until gh) {
+                      val my = ((gy + 0.5f) / gh * mb.h).toInt().coerceIn(0, mb.h - 1)
+                      for (gx in 0 until gw) {
+                          val mx = ((gx + 0.5f) / gw * mb.w).toInt().coerceIn(0, mb.w - 1)
+                          val dx = if (mir) gw - 1 - gx else gx
+                          out[gy * gw + dx] = mb.d[my * mb.w + mx]
+                      }
+                  }
+                  return out
+              }
+
               private fun process(img: ImageProxy) {
                   val plane = img.planes[0]
                   val buf = plane.buffer
@@ -712,7 +1299,7 @@ jobs:
                   val rh = if (rot == 90 || rot == 270) w else h
 
                   val gw = cols
-                  val gh = maxOf(1, (gw.toFloat() * rh / rw).toInt())
+                  val gh = maxOf(2, (gw.toFloat() * rh / rw).toInt())
                   val mir = front
                   val m = palette
                   val colors = IntArray(gw * gh)
@@ -753,15 +1340,26 @@ jobs:
                       }
                   }
 
+                  var mask: FloatArray? = null
+                  if (segOn && effect >= 4) {
+                      requestMask(img, rot)
+                      val mb = maskBox
+                      if (mb != null) mask = sampleMask(mb, gw, gh, mir)
+                  }
+                  val depth = if (effect >= 4) estimator.estimate(lum, mask, gw, gh) else lum
+                  val tear = if (effect >= 4 && estimator.subject) 0.22f else 0.5f
+
                   if (auto) {
                       val t = System.currentTimeMillis() / 1000.0
                       yaw = (sin(t * 0.9) * 0.7).toFloat()
                       pitch = (sin(t * 0.6) * 0.25).toFloat()
                   }
+                  viewYaw += (yaw - viewYaw) * 0.4f
+                  viewPitch += (pitch - viewPitch) * 0.4f
 
                   val bmp = renderer.render(
-                      colors, lum, gw, gh, rw.toFloat() / rh,
-                      effect, depthAmt, yaw, pitch, palette
+                      colors, lum, depth, gw, gh, rw.toFloat() / rh,
+                      effect, depthAmt, viewYaw, viewPitch, zoom, palette, tear
                   )
 
                   synchronized(recLock) {
@@ -776,7 +1374,11 @@ jobs:
                       }
                   }
 
-                  pixelView.post { pixelView.show(bmp) }
+                  val crisp = effect <= 3
+                  pixelView.post {
+                      pixelView.crisp = crisp
+                      pixelView.show(bmp)
+                  }
               }
 
               private fun toggleRecording() {
@@ -786,9 +1388,9 @@ jobs:
               private fun startRecording() {
                   try {
                       val values = ContentValues()
-                      values.put(MediaStore.Video.Media.DISPLAY_NAME, "PixelCam_" + System.currentTimeMillis() + ".mp4")
+                      values.put(MediaStore.Video.Media.DISPLAY_NAME, "VoxCam_" + System.currentTimeMillis() + ".mp4")
                       values.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-                      values.put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/PixelCam")
+                      values.put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/VoxCam")
                       val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
                       if (uri == null) {
                           Toast.makeText(this, "Не удалось создать файл", Toast.LENGTH_LONG).show()
@@ -805,7 +1407,7 @@ jobs:
                       mr.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
                       mr.setVideoSize(BW, BH)
                       mr.setVideoFrameRate(30)
-                      mr.setVideoEncodingBitRate(6000000)
+                      mr.setVideoEncodingBitRate(8000000)
                       mr.setOutputFile(pfd.fileDescriptor)
                       mr.prepare()
                       val surf = mr.surface
@@ -858,7 +1460,7 @@ jobs:
                   timerText.visibility = View.GONE
                   recInner.background = bgOf(REC, 0, true)
                   recInner.layoutParams = FrameLayout.LayoutParams(dp(58), dp(58), Gravity.CENTER)
-                  if (ok) Toast.makeText(this, "Видео сохранено: Movies/PixelCam", Toast.LENGTH_LONG).show()
+                  if (ok) Toast.makeText(this, "Видео сохранено: Movies/VoxCam", Toast.LENGTH_LONG).show()
                   else Toast.makeText(this, "Слишком короткая запись, не сохранено", Toast.LENGTH_LONG).show()
               }
           }
@@ -874,5 +1476,5 @@ jobs:
       - run: gradle assembleDebug
       - uses: actions/upload-artifact@v4
         with:
-          name: PixelCam-apk
+          name: VoxCam-apk
           path: app/build/outputs/apk/debug/*.apk
