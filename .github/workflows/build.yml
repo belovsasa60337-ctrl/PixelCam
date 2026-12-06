@@ -7,6 +7,258 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Create app files
+        run: |
+          mkdir -p app/src/main/java/com/example/pixelcam
+
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.pixelcam"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.pixelcam"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("androidx.camera:camera-core:1.3.4")
+              implementation("androidx.camera:camera-camera2:1.3.4")
+              implementation("androidx.camera:camera-lifecycle:1.3.4")
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.CAMERA" />
+              <uses-feature android:name="android.hardware.camera" android:required="false" />
+
+              <application
+                  android:label="Пиксель-камера"
+                  android:theme="@style/Theme.AppCompat.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:screenOrientation="portrait">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/example/pixelcam/PixelView.kt <<'EOF'
+          package com.example.pixelcam
+
+          import android.content.Context
+          import android.graphics.Bitmap
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.RectF
+          import android.view.View
+
+          class PixelView(context: Context) : View(context) {
+              private var bmp: Bitmap? = null
+              private val paint = Paint().apply { isFilterBitmap = false; isAntiAlias = false }
+              private val dst = RectF()
+
+              fun show(b: Bitmap) { bmp = b; invalidate() }
+
+              override fun onDraw(canvas: Canvas) {
+                  canvas.drawColor(Color.BLACK)
+                  val b = bmp ?: return
+                  val scale = minOf(width.toFloat() / b.width, height.toFloat() / b.height)
+                  val w = b.width * scale
+                  val h = b.height * scale
+                  dst.set((width - w) / 2, (height - h) / 2, (width + w) / 2, (height + h) / 2)
+                  canvas.drawBitmap(b, null, dst, paint)
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/pixelcam/MainActivity.kt <<'EOF'
+          package com.example.pixelcam
+
+          import android.Manifest
+          import android.content.pm.PackageManager
+          import android.graphics.Bitmap
+          import android.graphics.Color
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.view.ViewGroup
+          import android.widget.Button
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import android.widget.SeekBar
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.camera.core.CameraSelector
+          import androidx.camera.core.ImageAnalysis
+          import androidx.camera.core.ImageProxy
+          import androidx.camera.lifecycle.ProcessCameraProvider
+          import androidx.core.content.ContextCompat
+          import java.util.concurrent.Executors
+
+          class MainActivity : AppCompatActivity() {
+
+              private lateinit var pixelView: PixelView
+              private val exec = Executors.newSingleThreadExecutor()
+
+              @Volatile private var cols = 40
+              @Volatile private var mode = 0
+              @Volatile private var front = true
+
+              private val modeNames = listOf("Цвет", "Ч/Б", "4 уровня", "Ретро")
+
+              private val permLauncher =
+                  registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+                      if (ok) startCamera()
+                      else Toast.makeText(this, "Нужен доступ к камере", Toast.LENGTH_LONG).show()
+                  }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val d = resources.displayMetrics.density
+                  fun dp(v: Int) = (v * d).toInt()
+
+                  pixelView = PixelView(this)
+
+                  val label = TextView(this).apply {
+                      setTextColor(Color.WHITE); text = "Размер пикселя"
+                  }
+                  val seek = SeekBar(this).apply {
+                      max = 100; progress = cols - 8
+                      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                          override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) { cols = 8 + p }
+                          override fun onStartTrackingTouch(s: SeekBar?) {}
+                          override fun onStopTrackingTouch(s: SeekBar?) {}
+                      })
+                  }
+                  val flip = Button(this).apply {
+                      text = "Камера"
+                      setOnClickListener { front = !front; startCamera() }
+                  }
+                  val pal = Button(this).apply {
+                      text = "Цвета: ${modeNames[0]}"
+                      setOnClickListener { mode = (mode + 1) % modeNames.size; text = "Цвета: ${modeNames[mode]}" }
+                  }
+                  val row = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      addView(flip, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                      addView(pal, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  }
+                  val panel = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(16), dp(8), dp(16), dp(16))
+                      setBackgroundColor(Color.argb(160, 0, 0, 0))
+                      addView(label); addView(seek); addView(row)
+                  }
+                  val root = FrameLayout(this).apply {
+                      setBackgroundColor(Color.BLACK)
+                      fitsSystemWindows = true
+                      addView(pixelView, FrameLayout.LayoutParams(-1, -1))
+                      addView(panel, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+                  }
+                  setContentView(root)
+
+                  if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+                      == PackageManager.PERMISSION_GRANTED) startCamera()
+                  else permLauncher.launch(Manifest.permission.CAMERA)
+              }
+
+              private fun startCamera() {
+                  val future = ProcessCameraProvider.getInstance(this)
+                  future.addListener({
+                      val provider = future.get()
+                      val analysis = ImageAnalysis.Builder()
+                          .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                          .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                          .build()
+                      analysis.setAnalyzer(exec) { img -> try { process(img) } finally { img.close() } }
+                      val sel = if (front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
+                      try {
+                          provider.unbindAll()
+                          provider.bindToLifecycle(this, sel, analysis)
+                      } catch (e: Exception) {
+                          Toast.makeText(this, "Не удалось открыть камеру", Toast.LENGTH_LONG).show()
+                      }
+                  }, ContextCompat.getMainExecutor(this))
+              }
+
+              private fun process(img: ImageProxy) {
+                  val plane = img.planes[0]
+                  val buf = plane.buffer
+                  val rs = plane.rowStride
+                  val ps = plane.pixelStride
+                  val w = img.width
+                  val h = img.height
+                  val rot = img.imageInfo.rotationDegrees
+                  val rw = if (rot == 90 || rot == 270) h else w
+                  val rh = if (rot == 90 || rot == 270) w else h
+
+                  val gw = cols
+                  val gh = maxOf(1, (gw.toFloat() * rh / rw).toInt())
+                  val mir = front
+                  val m = mode
+                  val out = IntArray(gw * gh)
+                  val offs = floatArrayOf(0.25f, 0.75f)
+
+                  for (gy in 0 until gh) {
+                      for (gx in 0 until gw) {
+                          var r = 0; var g = 0; var b = 0
+                          for (oy in offs) for (ox in offs) {
+                              val rx = ((gx + ox) * rw / gw).toInt().coerceIn(0, rw - 1)
+                              val ry = ((gy + oy) * rh / gh).toInt().coerceIn(0, rh - 1)
+                              val sx: Int; val sy: Int
+                              when (rot) {
+                                  90 -> { sx = ry; sy = h - 1 - rx }
+                                  180 -> { sx = w - 1 - rx; sy = h - 1 - ry }
+                                  270 -> { sx = w - 1 - ry; sy = rx }
+                                  else -> { sx = rx; sy = ry }
+                              }
+                              val i = sy * rs + sx * ps
+                              r += buf.get(i).toInt() and 0xFF
+                              g += buf.get(i + 1).toInt() and 0xFF
+                              b += buf.get(i + 2).toInt() and 0xFF
+                          }
+                          r /= 4; g /= 4; b /= 4
+                          if (m != 0) {
+                              var l = (0.299 * r + 0.587 * g + 0.114 * b).toInt()
+                              if (m == 2) l = (l / 85) * 85
+                              if (m == 3) { r = l / 5; g = l; b = l / 3 } else { r = l; g = l; b = l }
+                          }
+                          val dx = if (mir) gw - 1 - gx else gx
+                          out[gy * gw + dx] = Color.rgb(r, g, b)
+                      }
+                  }
+                  val bmp = Bitmap.createBitmap(out, gw, gh, Bitmap.Config.ARGB_8888)
+                  pixelView.post { pixelView.show(bmp) }
+              }
+          }
+          EOF
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
