@@ -11,6 +11,7 @@ jobs:
       - name: Create app files
         run: |
           mkdir -p app/src/main/java/com/example/pixelcam app/src/main/res/values app/src/main/res/mipmap-anydpi app/src/main/res/drawable
+          rm -f app/src/main/java/com/example/pixelcam/Blur.kt
 
           cat > app/build.gradle.kts <<'EOF'
           plugins {
@@ -25,8 +26,8 @@ jobs:
                   applicationId = "com.example.pixelcam"
                   minSdk = 29
                   targetSdk = 34
-                  versionCode = 3
-                  versionName = "3.0"
+                  versionCode = 5
+                  versionName = "5.0"
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
@@ -175,7 +176,7 @@ jobs:
                   canvas.drawColor(Color.BLACK)
                   val b = bmp ?: return
                   paint.isFilterBitmap = !crisp
-                  val scale = minOf(width.toFloat() / b.width, height.toFloat() / b.height)
+                  val scale = maxOf(width.toFloat() / b.width, height.toFloat() / b.height)
                   val w = b.width * scale
                   val h = b.height * scale
                   dst.set((width - w) / 2, (height - h) / 2, (width + w) / 2, (height + h) / 2)
@@ -345,8 +346,9 @@ jobs:
           /**
            * Программный 3D-рендер сетки глубины: треугольники, z-буфер, освещение с бликами,
            * обрыв сетки на резких перепадах глубины.
-           * effect 0..3: режимы прошлой версии (пиксели, 3D цвет, 3D глина, 3D точки, рельеф по яркости).
-           * effect 4..7: новые режимы-сетка (объём, объём глина, глубина, сетка).
+           * effect 0..2: режимы прошлой версии (пиксели, 3D цвет, 3D глина).
+           * effect 3: 3D точки (кубики-воксели с гранями). effect 4: 3D кружки (бусины / плоские).
+           * effect 5..8: режимы-сетка (объём, объём глина, глубина, сетка).
            */
           class Renderer(private val w: Int, private val h: Int) {
               private val pix = IntArray(w * h)
@@ -373,9 +375,9 @@ jobs:
               fun render(
                   colors: IntArray, lum: FloatArray, depth: FloatArray, gw: Int, gh: Int, aspect: Float,
                   effect: Int, strength: Float, yaw: Float, pitch: Float, zoom: Float,
-                  palette: Int, tear: Float
+                  palette: Int, tear: Float, pstyle: Int
               ): Bitmap {
-                  if (effect <= 3) {
+                  if (effect <= 2) {
                       val p = prevH
                       if (p != null && p.size == lum.size) {
                           for (i in lum.indices) lum[i] = p[i] * 0.5f + lum[i] * 0.5f
@@ -387,14 +389,389 @@ jobs:
                       } else {
                           drawSplat(colors, lum, gw, gh, aspect, effect, strength, yaw, pitch, zoom, palette)
                       }
+                  } else if (effect == 3) {
+                      smoothColors(colors)
+                      drawVoxels(colors, depth, gw, gh, aspect, strength, yaw, pitch, zoom, tear < 0.3f)
+                  } else if (effect == 4) {
+                      smoothColors(colors)
+                      drawPoints(colors, depth, gw, gh, aspect, strength, yaw, pitch, zoom, tear < 0.3f, pstyle)
                   } else {
                       fillBackground()
-                      draw3d(colors, depth, gw, gh, aspect, effect - 3, strength, yaw, pitch, zoom, palette, tear)
+                      draw3d(colors, depth, gw, gh, aspect, effect - 4, strength, yaw, pitch, zoom, palette, tear)
                   }
                   val b = bmps[cur]
                   b.setPixels(pix, 0, w, 0, 0, w, h)
                   cur = 1 - cur
                   return b
+              }
+
+              // ---------- общие вещи для 3D точек и 3D кружков ----------
+
+              private val lightX: Float
+              private val lightY: Float
+              private val lightZ: Float
+              private val halfX: Float
+              private val halfY: Float
+              private val halfZ: Float
+
+              init {
+                  val ll = sqrt(0.4f * 0.4f + 0.5f * 0.5f + 0.75f * 0.75f)
+                  lightX = -0.4f / ll
+                  lightY = -0.5f / ll
+                  lightZ = 0.75f / ll
+                  val hzr = lightZ + 1f
+                  val hl = sqrt(lightX * lightX + lightY * lightY + hzr * hzr)
+                  halfX = lightX / hl
+                  halfY = lightY / hl
+                  halfZ = hzr / hl
+              }
+
+              private var prevCol: IntArray? = null
+              private val bgPts: IntArray by lazy { buildBg() }
+              private val cxs = FloatArray(8)
+              private val cys = FloatArray(8)
+              private val czs = FloatArray(8)
+
+              private fun buildBg(): IntArray {
+                  val a = IntArray(w * h)
+                  for (y in 0 until h) {
+                      val dy = (y - h * 0.46f) / (h * 0.5f)
+                      for (x in 0 until w) {
+                          val dx = (x - w * 0.5f) / (w * 0.5f)
+                          var t = dx * dx * 0.9f + dy * dy * 0.7f
+                          if (t > 1f) t = 1f
+                          a[y * w + x] = Color.rgb((22 - 18 * t).toInt(), (24 - 20 * t).toInt(), (40 - 32 * t).toInt())
+                      }
+                  }
+                  return a
+              }
+
+              private fun smoothColors(colors: IntArray) {
+                  val p = prevCol
+                  if (p != null && p.size == colors.size) {
+                      for (i in colors.indices) {
+                          val a = colors[i]
+                          val b = p[i]
+                          val r = (((a shr 16) and 0xFF) + ((b shr 16) and 0xFF)) shr 1
+                          val g = (((a shr 8) and 0xFF) + ((b shr 8) and 0xFF)) shr 1
+                          val bl = ((a and 0xFF) + (b and 0xFF)) shr 1
+                          colors[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or bl
+                      }
+                  }
+                  prevCol = colors.copyOf()
+              }
+
+              private fun faceTone(
+                  nx: Float, ny: Float, nz: Float, cosY: Float, sinY: Float, cosP: Float, sinP: Float
+              ): Float {
+                  val x1 = nx * cosY + nz * sinY
+                  val z1 = -nx * sinY + nz * cosY
+                  val y2 = ny * cosP - z1 * sinP
+                  val z2 = ny * sinP + z1 * cosP
+                  var lam = x1 * lightX + y2 * lightY + z2 * lightZ
+                  if (lam < 0f) lam = 0f
+                  return 0.42f + 0.95f * lam
+              }
+
+              private fun triFlat(
+                  x0: Float, y0: Float, z0: Float, x1: Float, y1: Float, z1: Float,
+                  x2: Float, y2: Float, z2: Float, col: Int
+              ) {
+                  val area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)
+                  if (area > -0.02f && area < 0.02f) return
+                  var minX = floor(min(x0, min(x1, x2))).toInt()
+                  if (minX < 0) minX = 0
+                  var maxX = ceil(max(x0, max(x1, x2))).toInt()
+                  if (maxX > w - 1) maxX = w - 1
+                  var minY = floor(min(y0, min(y1, y2))).toInt()
+                  if (minY < 0) minY = 0
+                  var maxY = ceil(max(y0, max(y1, y2))).toInt()
+                  if (maxY > h - 1) maxY = h - 1
+                  if (minX > maxX || minY > maxY) return
+                  val inv = 1f / area
+                  for (py in minY..maxY) {
+                      val fy = py + 0.5f
+                      val row = py * w
+                      for (px in minX..maxX) {
+                          val fx = px + 0.5f
+                          val w0 = ((x1 - fx) * (y2 - fy) - (x2 - fx) * (y1 - fy)) * inv
+                          if (w0 < -0.001f) continue
+                          val w1 = ((x2 - fx) * (y0 - fy) - (x0 - fx) * (y2 - fy)) * inv
+                          if (w1 < -0.001f) continue
+                          val w2 = 1f - w0 - w1
+                          if (w2 < -0.001f) continue
+                          val z = w0 * z0 + w1 * z1 + w2 * z2
+                          val idx = row + px
+                          if (z <= zb[idx]) continue
+                          zb[idx] = z
+                          pix[idx] = col
+                      }
+                  }
+              }
+
+              private fun quad(a: Int, b: Int, c: Int, d: Int, col: Int) {
+                  triFlat(cxs[a], cys[a], czs[a], cxs[b], cys[b], czs[b], cxs[c], cys[c], czs[c], col)
+                  triFlat(cxs[a], cys[a], czs[a], cxs[c], cys[c], czs[c], cxs[d], cys[d], czs[d], col)
+              }
+
+              // ---------- 3D точки: настоящие кубики-воксели с гранями ----------
+
+              private fun drawVoxels(
+                  colors: IntArray, depth: FloatArray, gw: Int, gh: Int, aspect: Float,
+                  strength: Float, yaw: Float, pitch: Float, zoom: Float, subject: Boolean
+              ) {
+                  System.arraycopy(bgPts, 0, pix, 0, pix.size)
+                  java.util.Arrays.fill(zb, -1e9f)
+
+                  val cosY = cos(yaw)
+                  val sinY = sin(yaw)
+                  val cosP = cos(pitch)
+                  val sinP = sin(pitch)
+                  val dist = 3.2f
+                  val base = min(w * 0.5f / aspect, h * 0.5f) * 1.06f * zoom
+                  val f = base * dist
+                  val cw = 2f * aspect / gw
+                  val ch = 2f / gh
+
+                  val sideSign = if (sinY < 0f) 1f else -1f
+                  val vSign = if (sinP > 0f) 1f else -1f
+                  val tf = faceTone(0f, 0f, 1f, cosY, sinY, cosP, sinP)
+                  val ts = faceTone(sideSign, 0f, 0f, cosY, sinY, cosP, sinP)
+                  val tv = faceTone(0f, vSign, 0f, cosY, sinY, cosP, sinP)
+
+                  for (gy in 0 until gh) {
+                      val yl = max(0, gy - 1)
+                      val yh = min(gh - 1, gy + 1)
+                      for (gx in 0 until gw) {
+                          val i = gy * gw + gx
+                          val d0 = depth[i]
+                          var bgPoint = false
+                          if (subject && d0 < 0.18f) {
+                              if (((gx + gy) and 1) == 1) continue
+                              bgPoint = true
+                          }
+                          val xl = max(0, gx - 1)
+                          val xh = min(gw - 1, gx + 1)
+
+                          var lamS = 0.6f
+                          var rim = 0f
+                          if (!bgPoint) {
+                              val zx = (depth[gy * gw + xh] - depth[gy * gw + xl]) * strength * 0.7f / ((xh - xl) * cw)
+                              val zy = (depth[yh * gw + gx] - depth[yl * gw + gx]) * strength * 0.7f / ((yh - yl) * ch)
+                              val nl = sqrt(zx * zx + zy * zy + 1f)
+                              val nx = -zx / nl
+                              val ny = -zy / nl
+                              val nz = 1f / nl
+                              val nx1 = nx * cosY + nz * sinY
+                              val nz1 = -nx * sinY + nz * cosY
+                              val ny2 = ny * cosP - nz1 * sinP
+                              val nz2 = ny * sinP + nz1 * cosP
+                              lamS = nx1 * lightX + ny2 * lightY + nz2 * lightZ
+                              if (lamS < 0f) lamS = 0f
+                              rim = 1f - (if (nz2 < 0f) 0f else nz2)
+                              rim = rim * rim * rim
+                          }
+
+                          val z = (d0 - 0.5f) * strength
+                          val x = ((gx + 0.5f) / gw - 0.5f) * 2f * aspect
+                          val y = ((gy + 0.5f) / gh - 0.5f) * 2f
+                          val hs = ch * 0.5f * (if (bgPoint) 0.5f else 0.76f)
+
+                          for (q in 0 until 8) {
+                              val ox = if ((q and 1) != 0) hs else -hs
+                              val oy = if ((q and 2) != 0) hs else -hs
+                              val oz = if ((q and 4) != 0) hs else -hs
+                              val px = x + ox
+                              val py = y + oy
+                              val pz = z + oz
+                              val x1 = px * cosY + pz * sinY
+                              val z1 = -px * sinY + pz * cosY
+                              val y2 = py * cosP - z1 * sinP
+                              val z2 = py * sinP + z1 * cosP
+                              var wv = dist - z2
+                              if (wv < 0.5f) wv = 0.5f
+                              val k = f / wv
+                              cxs[q] = w * 0.5f + x1 * k
+                              cys[q] = h * 0.5f + y2 * k
+                              czs[q] = z2
+                          }
+                          if (cxs[0] < -40f || cxs[0] > w + 40f || cys[0] < -40f || cys[0] > h + 40f) continue
+
+                          val c = colors[i]
+                          val cr = ((c shr 16) and 0xFF).toFloat()
+                          val cg = ((c shr 8) and 0xFF).toFloat()
+                          val cb = (c and 0xFF).toFloat()
+                          val surf = if (bgPoint) 0.40f else 0.62f + 0.55f * lamS
+                          val fog = if (bgPoint) 1f else 0.66f + 0.5f * d0
+                          val kb = surf * fog
+                          val rr = rim * 45f
+                          val rg = rim * 95f
+                          val rb = rim * 75f
+
+                          // боковая грань
+                          val sideCol = pack(cr * kb * ts + rr, cg * kb * ts + rg, cb * kb * ts + rb)
+                          if (sideSign > 0f) quad(1, 5, 7, 3, sideCol) else quad(0, 4, 6, 2, sideCol)
+                          // верхняя или нижняя грань
+                          val vCol = pack(cr * kb * tv + rr, cg * kb * tv + rg, cb * kb * tv + rb)
+                          if (vSign > 0f) quad(2, 3, 7, 6, vCol) else quad(0, 1, 5, 4, vCol)
+                          // передняя грань
+                          quad(4, 5, 7, 6, pack(cr * kb * tf + rr, cg * kb * tf + rg, cb * kb * tf + rb))
+                      }
+                  }
+              }
+
+              // ---------- 3D кружки: бусины и плоские кружочки ----------
+
+              private fun bead(
+                  cx: Float, cy: Float, r: Float, zc: Float, zr: Float,
+                  br: Float, bgc: Float, bb: Float, flat: Boolean
+              ) {
+                  if (r < 0.7f) {
+                      val px = cx.toInt()
+                      val py = cy.toInt()
+                      if (px < 0 || py < 0 || px >= w || py >= h) return
+                      val idx = py * w + px
+                      if (zc > zb[idx]) {
+                          zb[idx] = zc
+                          pix[idx] = pack(br, bgc, bb)
+                      }
+                      return
+                  }
+                  val x0 = max(0, floor(cx - r).toInt())
+                  val x1 = min(w - 1, ceil(cx + r).toInt())
+                  val y0 = max(0, floor(cy - r).toInt())
+                  val y1 = min(h - 1, ceil(cy + r).toInt())
+                  if (x0 > x1 || y0 > y1) return
+                  val inv = 1f / r
+                  for (py in y0..y1) {
+                      val dy = (py + 0.5f - cy) * inv
+                      val row = py * w
+                      for (px in x0..x1) {
+                          val dx = (px + 0.5f - cx) * inv
+                          val d2 = dx * dx + dy * dy
+                          if (d2 >= 1f) continue
+                          val nzs = sqrt(1f - d2)
+                          val zz = if (flat) zc else zc + nzs * zr
+                          val idx = row + px
+                          if (zz <= zb[idx]) continue
+                          var rr: Float
+                          var gg: Float
+                          var b2: Float
+                          if (flat) {
+                              rr = br * 1.05f
+                              gg = bgc * 1.05f
+                              b2 = bb * 1.05f
+                          } else {
+                              var lam = dx * lightX + dy * lightY + nzs * lightZ
+                              if (lam < 0f) lam = 0f
+                              var nh = dx * halfX + dy * halfY + nzs * halfZ
+                              if (nh < 0f) nh = 0f
+                              val q2 = nh * nh
+                              val q4 = q2 * q2
+                              val q8 = q4 * q4
+                              val q16 = q8 * q8
+                              val sh = (0.34f + 0.95f * lam) * 1.15f
+                              rr = br * sh + q16 * 150f
+                              gg = bgc * sh + q16 * 150f
+                              b2 = bb * sh + q16 * 150f
+                          }
+                          val edge = (1f - sqrt(d2)) * r
+                          if (edge < 1f) {
+                              val dst = pix[idx]
+                              val dr = ((dst shr 16) and 0xFF).toFloat()
+                              val dg = ((dst shr 8) and 0xFF).toFloat()
+                              val db = (dst and 0xFF).toFloat()
+                              rr = dr + (rr - dr) * edge
+                              gg = dg + (gg - dg) * edge
+                              b2 = db + (b2 - db) * edge
+                          }
+                          if (edge > 0.5f) zb[idx] = zz
+                          pix[idx] = pack(rr, gg, b2)
+                      }
+                  }
+              }
+
+              private fun drawPoints(
+                  colors: IntArray, depth: FloatArray, gw: Int, gh: Int, aspect: Float,
+                  strength: Float, yaw: Float, pitch: Float, zoom: Float,
+                  subject: Boolean, style: Int
+              ) {
+                  System.arraycopy(bgPts, 0, pix, 0, pix.size)
+                  java.util.Arrays.fill(zb, -1e9f)
+
+                  val cosY = cos(yaw)
+                  val sinY = sin(yaw)
+                  val cosP = cos(pitch)
+                  val sinP = sin(pitch)
+                  val dist = 3.2f
+                  val base = min(w * 0.5f / aspect, h * 0.5f) * 1.06f * zoom
+                  val f = base * dist
+                  val cw = 2f * aspect / gw
+                  val ch = 2f / gh
+
+                  for (gy in 0 until gh) {
+                      val yl = max(0, gy - 1)
+                      val yh = min(gh - 1, gy + 1)
+                      for (gx in 0 until gw) {
+                          val i = gy * gw + gx
+                          val d0 = depth[i]
+                          var bgPoint = false
+                          if (subject && d0 < 0.18f) {
+                              if (((gx + gy) and 1) == 1) continue
+                              bgPoint = true
+                          }
+                          val xl = max(0, gx - 1)
+                          val xh = min(gw - 1, gx + 1)
+                          val z = (d0 - 0.5f) * strength
+                          val x = ((gx + 0.5f) / gw - 0.5f) * 2f * aspect
+                          val y = ((gy + 0.5f) / gh - 0.5f) * 2f
+
+                          val x1 = x * cosY + z * sinY
+                          val z1 = -x * sinY + z * cosY
+                          val y2 = y * cosP - z1 * sinP
+                          val z2 = y * sinP + z1 * cosP
+                          var wv = dist - z2
+                          if (wv < 0.5f) wv = 0.5f
+                          val k = f / wv
+                          val sxp = w * 0.5f + x1 * k
+                          val syp = h * 0.5f + y2 * k
+                          if (sxp < -30f || sxp > w + 30f || syp < -30f || syp > h + 30f) continue
+                          val cellPx = ch * k
+
+                          var lamS = 0.6f
+                          var rim = 0f
+                          if (!bgPoint) {
+                              val zx = (depth[gy * gw + xh] - depth[gy * gw + xl]) * strength * 0.7f / ((xh - xl) * cw)
+                              val zy = (depth[yh * gw + gx] - depth[yl * gw + gx]) * strength * 0.7f / ((yh - yl) * ch)
+                              val nl = sqrt(zx * zx + zy * zy + 1f)
+                              val nx = -zx / nl
+                              val ny = -zy / nl
+                              val nz = 1f / nl
+                              val nx1 = nx * cosY + nz * sinY
+                              val nz1 = -nx * sinY + nz * cosY
+                              val ny2 = ny * cosP - nz1 * sinP
+                              val nz2 = ny * sinP + nz1 * cosP
+                              lamS = nx1 * lightX + ny2 * lightY + nz2 * lightZ
+                              if (lamS < 0f) lamS = 0f
+                              rim = 1f - (if (nz2 < 0f) 0f else nz2)
+                              rim = rim * rim * rim
+                          }
+                          val c = colors[i]
+                          val cr = ((c shr 16) and 0xFF).toFloat()
+                          val cg = ((c shr 8) and 0xFF).toFloat()
+                          val cb = (c and 0xFF).toFloat()
+                          val surf = if (bgPoint) 0.40f else 0.62f + 0.55f * lamS
+                          val fog = if (bgPoint) 1f else 0.66f + 0.5f * d0
+                          val tone = surf * fog
+                          val br = cr * tone + rim * 45f
+                          val bgc = cg * tone + rim * 95f
+                          val bb = cb * tone + rim * 75f
+                          val sizeK = if (bgPoint) 0.65f else 1f
+                          val zr = (2f / gh) * 0.6f
+
+                          bead(sxp, syp, cellPx * 0.58f * sizeK, z2, zr, br, bgc, bb, style == 1)
+                      }
+                  }
               }
 
               /** Рельеф прошлой версии: точки-квадраты по яркости. effect: 1 цвет, 2 глина, 3 точки. */
@@ -408,7 +785,7 @@ jobs:
                   val cosP = cos(pitch)
                   val sinP = sin(pitch)
                   val dist = 3.2f
-                  val base = min(w * 0.5f / aspect, h * 0.5f) * 0.92f * zoom
+                  val base = min(w * 0.5f / aspect, h * 0.5f) * 1.06f * zoom
                   val f = base * dist
                   val cell = 2f / gh
                   val sizeK = if (effect == 3) 0.45f else 1.15f
@@ -476,16 +853,15 @@ jobs:
               }
 
               private fun drawFlat(colors: IntArray, gw: Int, gh: Int) {
-                  val scale = min(w.toFloat() / gw, h.toFloat() / gh)
-                  val dw = (gw * scale).toInt()
-                  val dh = (gh * scale).toInt()
-                  val ox = (w - dw) / 2
-                  val oy = (h - dh) / 2
-                  for (y in 0 until dh) {
-                      val gy = min(gh - 1, (y / scale).toInt())
-                      for (x in 0 until dw) {
-                          val gx = min(gw - 1, (x / scale).toInt())
-                          pix[(oy + y) * w + ox + x] = colors[gy * gw + gx]
+                  val scale = max(w.toFloat() / gw, h.toFloat() / gh)
+                  val offX = (gw * scale - w) / 2f
+                  val offY = (gh * scale - h) / 2f
+                  for (y in 0 until h) {
+                      val gy = ((y + offY) / scale).toInt().coerceIn(0, gh - 1)
+                      val row = y * w
+                      for (x in 0 until w) {
+                          val gx = ((x + offX) / scale).toInt().coerceIn(0, gw - 1)
+                          pix[row + x] = colors[gy * gw + gx]
                       }
                   }
               }
@@ -534,7 +910,7 @@ jobs:
                   val cosP = cos(pitch)
                   val sinP = sin(pitch)
                   val dist = 3.2f
-                  val base = min(w * 0.5f / aspect, h * 0.5f) * 0.92f * zoom
+                  val base = min(w * 0.5f / aspect, h * 0.5f) * 1.06f * zoom
                   val f = base * dist
                   val cw = 2f * aspect / gw
                   val ch = 2f / gh
@@ -769,6 +1145,7 @@ jobs:
           import android.os.Handler
           import android.os.Looper
           import android.os.ParcelFileDescriptor
+          import android.text.TextUtils
           import android.provider.MediaStore
           import android.view.Gravity
           import android.view.Surface
@@ -781,11 +1158,15 @@ jobs:
           import android.widget.Toast
           import androidx.activity.result.contract.ActivityResultContracts
           import androidx.appcompat.app.AppCompatActivity
+          import androidx.camera.core.Camera
           import androidx.camera.core.CameraSelector
           import androidx.camera.core.ImageAnalysis
           import androidx.camera.core.ImageProxy
           import androidx.camera.lifecycle.ProcessCameraProvider
           import androidx.core.content.ContextCompat
+          import androidx.core.view.ViewCompat
+          import androidx.core.view.WindowCompat
+          import androidx.core.view.WindowInsetsCompat
           import com.google.mlkit.vision.common.InputImage
           import com.google.mlkit.vision.segmentation.Segmentation
           import com.google.mlkit.vision.segmentation.Segmenter
@@ -798,8 +1179,13 @@ jobs:
 
               private class MaskBox(val d: FloatArray, val w: Int, val h: Int)
 
-              private val BW = 540
-              private val BH = 960
+              private class FrameData(
+                  val colors: IntArray, val lum: FloatArray, val depth: FloatArray,
+                  val gw: Int, val gh: Int, val aspect: Float, val tear: Float, val hasDepth: Boolean
+              )
+
+              @Volatile private var BW = 544
+              @Volatile private var BH = 960
 
               private val ACC = Color.parseColor("#7CFFCB")
               private val REC = Color.parseColor("#FF3B5C")
@@ -807,7 +1193,7 @@ jobs:
               private val CHIP = Color.parseColor("#2B2B3A")
               private val MUTED = Color.parseColor("#9AA0B4")
 
-              private val effectNames = listOf("Пиксели", "3D цвет", "3D глина", "3D точки", "Объём", "Объём глина", "Глубина", "Сетка")
+              private val effectNames = listOf("Пиксели", "3D цвет", "3D глина", "3D точки", "3D кружки", "Объём", "Объём глина", "Глубина", "Сетка")
               private val paletteNames = listOf("Цвет", "Ч/Б", "4 уровня", "Ретро")
 
               private lateinit var pixelView: PixelView
@@ -816,17 +1202,24 @@ jobs:
               private lateinit var recInner: View
               private lateinit var autoBtn: TextView
               private lateinit var segBtn: TextView
+              private lateinit var torchBtn: TextView
               private lateinit var sizeLabel: TextView
               private lateinit var sizeSeek: SeekBar
               private lateinit var sheet: View
               private lateinit var scrim: View
               private var paintEffectChips: ((Int) -> Unit)? = null
 
-              private val renderer = Renderer(BW, BH)
+              @Volatile private var renderer: Renderer? = null
+              @Volatile private var latest: FrameData? = null
+              @Volatile private var running = false
+              private var renderThread: Thread? = null
+              private var pendingTorch = false
               private val estimator = DepthEstimator()
               private val exec = Executors.newSingleThreadExecutor()
               private val ui = Handler(Looper.getMainLooper())
 
+              private var camera: Camera? = null
+              private var torchOn = false
               private var segmenter: Segmenter? = null
               private val segBusy = AtomicBoolean(false)
               @Volatile private var maskBox: MaskBox? = null
@@ -841,6 +1234,8 @@ jobs:
               @Volatile private var auto = false
               @Volatile private var front = true
               @Volatile private var segOn = true
+              @Volatile private var pstyle = 0
+              @Volatile private var lastTouch = 0L
 
               private var viewYaw = 0f
               private var viewPitch = 0f
@@ -973,8 +1368,32 @@ jobs:
 
               private fun applyEffect(i: Int) {
                   effect = i
-                  sizeSeek.progress = (if (i <= 3) 40 else 90) - 12
+                  sizeSeek.progress = (if (i <= 2) 40 else if (i <= 4) 64 else 90) - 12
                   refreshStatus()
+              }
+
+              private fun styleTorch() {
+                  if (torchOn) {
+                      torchBtn.background = bgOf(ACC, 24)
+                      torchBtn.setTextColor(Color.parseColor("#0B0B10"))
+                  } else {
+                      torchBtn.background = bgOf(Color.parseColor("#99000000"), 24)
+                      torchBtn.setTextColor(Color.WHITE)
+                  }
+              }
+
+              private fun toggleTorch() {
+                  val cam = camera
+                  if (cam != null && cam.cameraInfo.hasFlashUnit()) {
+                      torchOn = !torchOn
+                      cam.cameraControl.enableTorch(torchOn)
+                      styleTorch()
+                  } else {
+                      pendingTorch = true
+                      front = false
+                      refreshStatus()
+                      startCamera()
+                  }
               }
 
               private fun refreshStatus() {
@@ -997,7 +1416,7 @@ jobs:
                   head.orientation = LinearLayout.HORIZONTAL
                   head.gravity = Gravity.CENTER_VERTICAL
                   val title = TextView(this)
-                  title.text = "Меню"
+                  title.text = "Меню · версия 5"
                   title.setTextColor(Color.WHITE)
                   title.textSize = 20f
                   title.typeface = Typeface.DEFAULT_BOLD
@@ -1019,6 +1438,10 @@ jobs:
                   content.addView(sectionLabel("ЦВЕТА"))
                   val pg = chipGroup(paletteNames, palette) { palette = it; refreshStatus() }
                   content.addView(pg.first)
+
+                  content.addView(sectionLabel("СТИЛЬ РЕЖИМА «3D КРУЖКИ»"))
+                  val st = chipGroup(listOf("Бусины", "Плоские"), pstyle) { pstyle = it }
+                  content.addView(st.first)
 
                   sizeLabel = sectionLabel("ДЕТАЛИЗАЦИЯ: " + cols + " колонок")
                   content.addView(sizeLabel)
@@ -1068,7 +1491,7 @@ jobs:
 
                   val hint = TextView(this)
                   hint.text = "В 3D тяни пальцем, чтобы вращать. Два пальца: приближение. Двойной тап: сброс вида. " +
-                      "Режимы «Объём», «Глубина» и «Сетка» вырезают человека, при хорошем свете лучше."
+                      "Режимы «3D точки», «3D кружки», «Объём», «Глубина» и «Сетка» вырезают человека, при хорошем свете лучше."
                   hint.setTextColor(MUTED)
                   hint.textSize = 12f
                   hint.setPadding(0, dp(14), 0, 0)
@@ -1095,6 +1518,7 @@ jobs:
 
                   pixelView = PixelView(this)
                   pixelView.onDrag = { dx, dy ->
+                      lastTouch = System.currentTimeMillis()
                       yaw = (yaw + dx * 0.008f).coerceIn(-1.5f, 1.5f)
                       pitch = (pitch + dy * 0.008f).coerceIn(-1.1f, 1.1f)
                       if (auto) {
@@ -1102,7 +1526,10 @@ jobs:
                           autoBtn.text = "Автовращение: выкл"
                       }
                   }
-                  pixelView.onZoom = { fct -> zoom = (zoom * fct).coerceIn(0.6f, 3f) }
+                  pixelView.onZoom = { fct ->
+                      lastTouch = System.currentTimeMillis()
+                      zoom = (zoom * fct).coerceIn(0.6f, 3f)
+                  }
                   pixelView.onReset = { yaw = 0f; pitch = 0f; zoom = 1f }
 
                   val title = TextView(this)
@@ -1113,6 +1540,8 @@ jobs:
                   statusText = TextView(this)
                   statusText.setTextColor(MUTED)
                   statusText.textSize = 12f
+                  statusText.maxLines = 1
+                  statusText.ellipsize = TextUtils.TruncateAt.END
                   val left = LinearLayout(this)
                   left.orientation = LinearLayout.VERTICAL
                   left.addView(title)
@@ -1166,8 +1595,15 @@ jobs:
                   recOuter.addView(recInner, FrameLayout.LayoutParams(dp(58), dp(58), Gravity.CENTER))
                   recOuter.setOnClickListener { toggleRecording() }
 
+                  torchBtn = pill("Фонарик") { toggleTorch() }
+                  val leftCol = LinearLayout(this)
+                  leftCol.orientation = LinearLayout.VERTICAL
+                  leftCol.addView(torchBtn, LinearLayout.LayoutParams(-2, -2))
+                  val camLp = LinearLayout.LayoutParams(-2, -2)
+                  camLp.topMargin = dp(8)
+                  leftCol.addView(camBtn, camLp)
                   val lw = FrameLayout(this)
-                  lw.addView(camBtn, FrameLayout.LayoutParams(-2, -2, Gravity.START or Gravity.CENTER_VERTICAL))
+                  lw.addView(leftCol, FrameLayout.LayoutParams(-2, -2, Gravity.START or Gravity.CENTER_VERTICAL))
                   val rw = FrameLayout(this)
                   rw.addView(fxBtn, FrameLayout.LayoutParams(-2, -2, Gravity.END or Gravity.CENTER_VERTICAL))
                   val bottom = LinearLayout(this)
@@ -1186,7 +1622,6 @@ jobs:
 
                   val root = FrameLayout(this)
                   root.setBackgroundColor(Color.BLACK)
-                  root.fitsSystemWindows = true
                   root.addView(pixelView, FrameLayout.LayoutParams(-1, -1))
                   root.addView(top, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
                   root.addView(bottom, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
@@ -1194,6 +1629,18 @@ jobs:
                   val slp = FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM)
                   slp.setMargins(dp(10), dp(60), dp(10), dp(10))
                   root.addView(sheet, slp)
+                  WindowCompat.setDecorFitsSystemWindows(window, false)
+                  window.statusBarColor = Color.TRANSPARENT
+                  window.navigationBarColor = Color.TRANSPARENT
+                  ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
+                      val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+                      top.setPadding(dp(20), bars.top + dp(12), dp(20), dp(8))
+                      bottom.setPadding(dp(20), dp(10), dp(20), bars.bottom + dp(24))
+                      val lp = sheet.layoutParams as FrameLayout.LayoutParams
+                      lp.setMargins(dp(10), bars.top + dp(60), dp(10), bars.bottom + dp(10))
+                      sheet.layoutParams = lp
+                      insets
+                  }
                   setContentView(root)
 
                   refreshStatus()
@@ -1203,9 +1650,15 @@ jobs:
                   else permLauncher.launch(Manifest.permission.CAMERA)
               }
 
+              override fun onStart() {
+                  super.onStart()
+                  startRenderLoop()
+              }
+
               override fun onStop() {
                   super.onStop()
                   if (recording) stopRecording()
+                  stopRenderLoop()
               }
 
               override fun onDestroy() {
@@ -1224,7 +1677,7 @@ jobs:
                           .build()
                       analysis.setAnalyzer(exec) { img ->
                           try {
-                              process(img)
+                              analyze(img)
                           } catch (e: Exception) {
                           } finally {
                               img.close()
@@ -1233,7 +1686,19 @@ jobs:
                       val sel = if (front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
                       try {
                           provider.unbindAll()
-                          provider.bindToLifecycle(this, sel, analysis)
+                          val cam = provider.bindToLifecycle(this, sel, analysis)
+                          camera = cam
+                          torchOn = false
+                          if (pendingTorch) {
+                              pendingTorch = false
+                              if (cam.cameraInfo.hasFlashUnit()) {
+                                  cam.cameraControl.enableTorch(true)
+                                  torchOn = true
+                              } else {
+                                  Toast.makeText(this, "У этой камеры нет фонарика", Toast.LENGTH_LONG).show()
+                              }
+                          }
+                          styleTorch()
                       } catch (e: Exception) {
                           Toast.makeText(this, "Не удалось открыть камеру", Toast.LENGTH_LONG).show()
                       }
@@ -1274,12 +1739,15 @@ jobs:
                   }
               }
 
-              private fun sampleMask(mb: MaskBox, gw: Int, gh: Int, mir: Boolean): FloatArray {
+              private fun sampleMask(
+                  mb: MaskBox, gw: Int, gh: Int, mir: Boolean,
+                  cu0: Float, cv0: Float, cwf: Float, chf: Float
+              ): FloatArray {
                   val out = FloatArray(gw * gh)
                   for (gy in 0 until gh) {
-                      val my = ((gy + 0.5f) / gh * mb.h).toInt().coerceIn(0, mb.h - 1)
+                      val my = ((cv0 + (gy + 0.5f) / gh * chf) * mb.h).toInt().coerceIn(0, mb.h - 1)
                       for (gx in 0 until gw) {
-                          val mx = ((gx + 0.5f) / gw * mb.w).toInt().coerceIn(0, mb.w - 1)
+                          val mx = ((cu0 + (gx + 0.5f) / gw * cwf) * mb.w).toInt().coerceIn(0, mb.w - 1)
                           val dx = if (mir) gw - 1 - gx else gx
                           out[gy * gw + dx] = mb.d[my * mb.w + mx]
                       }
@@ -1287,7 +1755,13 @@ jobs:
                   return out
               }
 
-              private fun process(img: ImageProxy) {
+              /** Анализ кадра камеры: цвета, яркость, глубина. Рисованием занимается отдельный поток. */
+              private fun analyze(img: ImageProxy) {
+                  val vw = pixelView.width
+                  val vh = pixelView.height
+                  if (vw <= 0 || vh <= 0) return
+                  val sa = if (renderer != null) BW.toFloat() / BH else vw.toFloat() / vh
+
                   val plane = img.planes[0]
                   val buf = plane.buffer
                   val rs = plane.rowStride
@@ -1298,8 +1772,17 @@ jobs:
                   val rw = if (rot == 90 || rot == 270) h else w
                   val rh = if (rot == 90 || rot == 270) w else h
 
+                  // камера обрезается по центру под пропорции экрана, чтобы картинка занимала весь экран
+                  val ra = rw.toFloat() / rh
+                  var cwf = 1f
+                  var chf = 1f
+                  if (ra > sa) cwf = sa / ra else chf = ra / sa
+                  val cu0 = (1f - cwf) / 2f
+                  val cv0 = (1f - chf) / 2f
+
+                  val eff = effect
                   val gw = cols
-                  val gh = maxOf(2, (gw.toFloat() * rh / rw).toInt())
+                  val gh = maxOf(2, Math.round(gw / sa))
                   val mir = front
                   val m = palette
                   val colors = IntArray(gw * gh)
@@ -1312,8 +1795,8 @@ jobs:
                           var g = 0
                           var b = 0
                           for (oy in offs) for (ox in offs) {
-                              val rx = ((gx + ox) * rw / gw).toInt().coerceIn(0, rw - 1)
-                              val ry = ((gy + oy) * rh / gh).toInt().coerceIn(0, rh - 1)
+                              val rx = ((cu0 + (gx + ox) / gw * cwf) * rw).toInt().coerceIn(0, rw - 1)
+                              val ry = ((cv0 + (gy + oy) / gh * chf) * rh).toInt().coerceIn(0, rh - 1)
                               val sx: Int
                               val sy: Int
                               when (rot) {
@@ -1341,25 +1824,83 @@ jobs:
                   }
 
                   var mask: FloatArray? = null
-                  if (segOn && effect >= 4) {
+                  if (segOn && eff >= 3) {
                       requestMask(img, rot)
                       val mb = maskBox
-                      if (mb != null) mask = sampleMask(mb, gw, gh, mir)
+                      if (mb != null) mask = sampleMask(mb, gw, gh, mir, cu0, cv0, cwf, chf)
                   }
-                  val depth = if (effect >= 4) estimator.estimate(lum, mask, gw, gh) else lum
-                  val tear = if (effect >= 4 && estimator.subject) 0.22f else 0.5f
+                  val depth = if (eff >= 3) estimator.estimate(lum, mask, gw, gh) else lum
+                  val tear = if (eff >= 3 && estimator.subject) 0.22f else 0.5f
+                  latest = FrameData(colors, lum, depth, gw, gh, sa, tear, eff >= 3)
+              }
+
+              // ---------- отдельный поток отрисовки: плавное вращение независимо от скорости камеры ----------
+
+              private fun startRenderLoop() {
+                  if (running) return
+                  running = true
+                  val t = Thread { renderLoop() }
+                  t.isDaemon = true
+                  renderThread = t
+                  t.start()
+              }
+
+              private fun stopRenderLoop() {
+                  running = false
+                  try { renderThread?.join(500) } catch (e: InterruptedException) { }
+                  renderThread = null
+              }
+
+              private fun renderLoop() {
+                  while (running) {
+                      val t0 = System.nanoTime()
+                      try {
+                          renderOnce()
+                      } catch (e: Exception) {
+                      }
+                      val ms = (System.nanoTime() - t0) / 1000000
+                      if (ms < 33) {
+                          try { Thread.sleep(33 - ms) } catch (e: InterruptedException) { }
+                      }
+                  }
+              }
+
+              private fun renderOnce() {
+                  var r = renderer
+                  if (r == null) {
+                      val vw = pixelView.width
+                      val vh = pixelView.height
+                      if (vw <= 0 || vh <= 0) return
+                      val bw = 544
+                      val bh = maxOf(16, Math.round(bw.toFloat() * vh / vw / 16f) * 16)
+                      r = Renderer(bw, bh)
+                      BW = bw
+                      BH = bh
+                      renderer = r
+                  }
+                  val fd = latest ?: return
+                  val eff = effect
+                  if (eff >= 3 && !fd.hasDepth) return
 
                   if (auto) {
                       val t = System.currentTimeMillis() / 1000.0
                       yaw = (sin(t * 0.9) * 0.7).toFloat()
                       pitch = (sin(t * 0.6) * 0.25).toFloat()
                   }
-                  viewYaw += (yaw - viewYaw) * 0.4f
-                  viewPitch += (pitch - viewPitch) * 0.4f
+                  viewYaw += (yaw - viewYaw) * 0.3f
+                  viewPitch += (pitch - viewPitch) * 0.3f
+                  var ey = viewYaw
+                  var ep = viewPitch
+                  val nowMs = System.currentTimeMillis()
+                  if ((eff == 3 || eff == 4) && !auto && nowMs - lastTouch > 1500) {
+                      val ts = nowMs / 1000.0
+                      ey += (sin(ts * 0.8) * 0.07).toFloat()
+                      ep += (sin(ts * 0.55) * 0.035).toFloat()
+                  }
 
-                  val bmp = renderer.render(
-                      colors, lum, depth, gw, gh, rw.toFloat() / rh,
-                      effect, depthAmt, viewYaw, viewPitch, zoom, palette, tear
+                  val bmp = r.render(
+                      fd.colors, fd.lum, fd.depth, fd.gw, fd.gh, fd.aspect,
+                      eff, depthAmt, ey, ep, zoom, palette, fd.tear, pstyle
                   )
 
                   synchronized(recLock) {
@@ -1374,7 +1915,7 @@ jobs:
                       }
                   }
 
-                  val crisp = effect <= 3
+                  val crisp = eff <= 2
                   pixelView.post {
                       pixelView.crisp = crisp
                       pixelView.show(bmp)
@@ -1386,6 +1927,10 @@ jobs:
               }
 
               private fun startRecording() {
+                  if (renderer == null) {
+                      Toast.makeText(this, "Подожди секунду, камера запускается", Toast.LENGTH_SHORT).show()
+                      return
+                  }
                   try {
                       val values = ContentValues()
                       values.put(MediaStore.Video.Media.DISPLAY_NAME, "VoxCam_" + System.currentTimeMillis() + ".mp4")
